@@ -5,17 +5,17 @@ import (
 	"context"
 	"encoding/gob"
 	"fmt"
-	"reflect"
+	"log/slog"
 	"runtime/pprof"
 	"time"
+	"unique"
 	"unsafe"
 
-	"github.com/RoaringBitmap/roaring"
+	"github.com/RoaringBitmap/roaring/v2"
 	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/generics/heap"
-	"github.com/anacrolix/log"
+	"github.com/anacrolix/missinggo/v2/panicif"
 	"github.com/anacrolix/multiless"
-
 	requestStrategy "github.com/anacrolix/torrent/internal/request-strategy"
 	"github.com/anacrolix/torrent/metainfo"
 	typedRoaring "github.com/anacrolix/torrent/typed-roaring"
@@ -28,7 +28,6 @@ type (
 )
 
 func (t *Torrent) requestStrategyPieceOrderState(i int) requestStrategy.PieceRequestOrderState {
-	t.slogger().Debug("requestStrategyPieceOrderState", "pieceIndex", i)
 	return requestStrategy.PieceRequestOrderState{
 		Priority:     t.piece(i).purePriority(),
 		Partial:      t.piecePartiallyDownloaded(i),
@@ -50,11 +49,7 @@ func (p peerId) Uintptr() uintptr {
 }
 
 func (p peerId) GobEncode() (b []byte, _ error) {
-	*(*reflect.SliceHeader)(unsafe.Pointer(&b)) = reflect.SliceHeader{
-		Data: uintptr(unsafe.Pointer(&p.ptr)),
-		Len:  int(unsafe.Sizeof(p.ptr)),
-		Cap:  int(unsafe.Sizeof(p.ptr)),
-	}
+	b = unsafe.Slice((*byte)(unsafe.Pointer(&p.ptr)), unsafe.Sizeof(p.ptr))
 	return
 }
 
@@ -64,13 +59,9 @@ func (p *peerId) GobDecode(b []byte) error {
 	}
 	ptr := unsafe.Pointer(&b[0])
 	p.ptr = *(*uintptr)(ptr)
-	log.Printf("%p", ptr)
-	dst := reflect.SliceHeader{
-		Data: uintptr(unsafe.Pointer(&p.Peer)),
-		Len:  int(unsafe.Sizeof(p.Peer)),
-		Cap:  int(unsafe.Sizeof(p.Peer)),
-	}
-	copy(*(*[]byte)(unsafe.Pointer(&dst)), b)
+	slog.Debug("decoded peerId", "ptr", fmt.Sprintf("%p", ptr))
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(&p.Peer)), unsafe.Sizeof(p.Peer))
+	copy(dst, b)
 	return nil
 }
 
@@ -86,10 +77,48 @@ type (
 type desiredPeerRequests struct {
 	requestIndexes []RequestIndex
 	peer           *PeerConn
-	pieceStates    []g.Option[requestStrategy.PieceRequestOrderState]
+	pieceStates    *peerRequestPieceStates
+	// The generation of pieceStates this was built against. The states are shared by all the
+	// Torrent's peers, so if someone else fills them while we're still sorting, our comparisons are
+	// against another peer's states.
+	pieceStatesGen uint64
+}
+
+type peerRequestPieceStates struct {
+	m map[pieceIndex]unique.Handle[requestStrategy.PieceRequestOrderState]
+	// Incremented whenever the states are discarded, so holders of a previous fill can detect it.
+	gen uint64
+}
+
+// Panics if the piece state wasn't set for this generation. Every request index that gets sorted
+// must have had its piece state set first.
+func (me *peerRequestPieceStates) Get(index pieceIndex) requestStrategy.PieceRequestOrderState {
+	h, ok := me.m[index]
+	panicif.False(ok)
+	return h.Value()
+}
+
+func (me *peerRequestPieceStates) Set(index pieceIndex, value requestStrategy.PieceRequestOrderState) {
+	// Nothing that reaches here should be zero: the peer has the piece, so its availability is at
+	// least one. If that changes, Get's presence check stops distinguishing unset from zero.
+	panicif.Zero(value)
+	g.MakeMapIfNil(&me.m)
+	me.m[index] = unique.Make(value)
+}
+
+// Reset all values without discarding allocation.
+func (me *peerRequestPieceStates) Clear() {
+	clear(me.m)
+	me.gen++
+}
+
+func (me *peerRequestPieceStates) Reset() {
+	me.m = nil
+	me.gen++
 }
 
 func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex) bool {
+	panicif.NotEq(p.pieceStatesGen, p.pieceStates.gen)
 	t := p.peer.t
 	leftPieceIndex := t.pieceIndexOfRequestIndex(leftRequest)
 	rightPieceIndex := t.pieceIndexOfRequestIndex(rightRequest)
@@ -103,8 +132,8 @@ func (p *desiredPeerRequests) lessByValue(leftRequest, rightRequest RequestIndex
 			!p.peer.peerAllowedFast.Contains(rightPieceIndex),
 		)
 	}
-	leftPiece := p.pieceStates[leftPieceIndex].UnwrapPtr()
-	rightPiece := p.pieceStates[rightPieceIndex].UnwrapPtr()
+	leftPiece := p.pieceStates.Get(leftPieceIndex)
+	rightPiece := p.pieceStates.Get(rightPieceIndex)
 	// Putting this first means we can steal requests from lesser-performing peers for our first few
 	// new requests.
 	priority := func() PiecePriority {
@@ -212,12 +241,18 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 	if t.dataDownloadDisallowed.Bool() {
 		return
 	}
+	if t.storage == nil {
+		return
+	}
 	requestHeap := desiredPeerRequests{
 		peer:           p,
-		pieceStates:    t.requestPieceStates,
+		pieceStates:    &t.requestPieceStates,
 		requestIndexes: t.requestIndexes,
 	}
-	clear(requestHeap.pieceStates)
+	candidateLimit := p.requestCandidateLimit()
+	var stealCandidates []RequestIndex
+	requestHeap.pieceStates.Clear()
+	requestHeap.pieceStatesGen = t.requestPieceStates.gen
 	t.logPieceRequestOrder()
 	// Caller-provided allocation for roaring bitmap iteration.
 	var it typedRoaring.Iterator[RequestIndex]
@@ -229,7 +264,7 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 			if !p.peerHasPiece(pieceIndex) {
 				return true
 			}
-			requestHeap.pieceStates[pieceIndex].Set(pieceExtra)
+			requestHeap.pieceStates.Set(pieceIndex, pieceExtra)
 			allowedFast := p.peerAllowedFast.Contains(pieceIndex)
 			t.iterUndirtiedRequestIndexesInPiece(&it, pieceIndex, func(r requestStrategy.RequestIndex) {
 				if !allowedFast {
@@ -251,14 +286,49 @@ func (p *PeerConn) getDesiredRequestState() (desired desiredRequestState) {
 					// Can't re-request while awaiting acknowledgement.
 					return
 				}
-				requestHeap.requestIndexes = append(requestHeap.requestIndexes, r)
+				requestingPeer := t.requestingPeer(r)
+				if requestingPeer == nil || requestingPeer == p {
+					if len(requestHeap.requestIndexes) < candidateLimit {
+						requestHeap.requestIndexes = append(requestHeap.requestIndexes, r)
+					}
+				} else if len(stealCandidates) < candidateLimit {
+					if stealCandidates == nil {
+						stealCandidates = make([]RequestIndex, 0, candidateLimit)
+					}
+					stealCandidates = append(stealCandidates, r)
+				}
 			})
-			return true
+			return len(requestHeap.requestIndexes) < candidateLimit
 		},
+	)
+	requestHeap.requestIndexes = mergeRequestCandidates(
+		requestHeap.requestIndexes,
+		stealCandidates,
+		candidateLimit,
 	)
 	t.assertPendingRequests()
 	desired.Requests = requestHeap
 	return
+}
+
+func mergeRequestCandidates(primary, steal []RequestIndex, limit int) []RequestIndex {
+	remaining := max(0, limit-len(primary))
+	return append(primary, steal[:min(len(steal), remaining)]...)
+}
+
+func (p *PeerConn) requestCandidateLimit() int {
+	// The piece order is already sorted by urgency, partial state,
+	// availability and piece index. Keep enough alternatives to refill the
+	// peer pipeline without rebuilding a heap containing the entire readahead
+	// window after every received 16 KiB chunk.
+	return requestCandidateLimitFor(
+		int(p.t.chunksPerRegularPiece()),
+		int(p.nominalMaxRequests()),
+	)
+}
+
+func requestCandidateLimitFor(chunksPerPiece, nominalMaxRequests int) int {
+	return max(chunksPerPiece*2, nominalMaxRequests*4)
 }
 
 // Update requests if there's a reason assigned.
@@ -327,7 +397,7 @@ func (p *Peer) allowSendNotInterested() bool {
 		return false
 	}
 	// Allow losing interest if we have all the pieces the peer has.
-	return roaring.AndNot(p.peerPieces(), &p.t._completedPieces).IsEmpty()
+	return roaring.AndNot(p.peerPieces(), &p.t._completedPieces.Bitmap).IsEmpty()
 }
 
 // Transmit/action the request state to the peer. This includes work-stealing from other peers and
@@ -354,10 +424,7 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 
 	t := p.t
 	originalRequestCount := current.Requests.GetCardinality()
-	for {
-		if requestHeap.Len() == 0 {
-			break
-		}
+	for requestHeap.Len() > 0 {
 		numPending := maxRequests(current.Requests.GetCardinality() + current.Cancelled.GetCardinality())
 		if numPending >= p.nominalMaxRequests() {
 			break
@@ -391,6 +458,12 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 			if diff > 1 || (diff == 1 && !p.lastUsefulChunkReceived.After(existing.lastUsefulChunkReceived)) {
 				continue
 			}
+			// Don't steal a request the current holder has not had time to answer. The tests
+			// above compare queue depths, which say nothing about whether the block is already
+			// on the wire; see ClientConfig.StealRequestGrace.
+			if !t.stealRequestGraceElapsed(req) {
+				continue
+			}
 			t.cancelRequest(req)
 		}
 		more = p.mustRequest(req)
@@ -411,6 +484,21 @@ func (p *PeerConn) applyRequestState(next desiredRequestState) {
 	// 	"requests %v->%v (peak %v->%v) reason %q (peer %v)",
 	// 	originalRequestCount, current.Requests.GetCardinality(), p.peakRequests, newPeakRequests, p.needRequestUpdate, p)
 	p.peakRequests = newPeakRequests
+}
+
+// stealRequestGraceElapsed reports whether req has been outstanding with its current holder
+// long enough for another peer to be allowed to take it. Always true when
+// ClientConfig.StealRequestGrace is unset, which is the historical behaviour.
+//
+// The clock is requestState.when, which PeerConn.request rewrites on every issue, so the
+// grace is measured against the current holder rather than the request's total lifetime.
+func (t *Torrent) stealRequestGraceElapsed(req RequestIndex) bool {
+	grace := t.cl.config.StealRequestGrace
+	if grace <= 0 {
+		return true
+	}
+	// The caller has already resolved a requesting peer for req, so the state is present.
+	return time.Since(t.requestState[req].when) >= grace
 }
 
 // This could be set to 10s to match the unchoke/request update interval recommended by some

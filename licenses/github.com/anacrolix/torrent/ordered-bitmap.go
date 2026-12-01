@@ -35,7 +35,8 @@ func (o *orderedBitmap[T]) Contains(index T) bool {
 func (o *orderedBitmap[T]) Add(index T) {
 	o.bitmap.Add(index)
 	if _, ok := o.elements[index]; !ok {
-		g.MakeMapIfNilAndSet(&o.elements, index, o.order.PushBack(index))
+		g.MakeMapIfNil(&o.elements)
+		g.MapInsert(o.elements, index, o.order.PushBack(index))
 	}
 }
 
@@ -70,4 +71,8 @@ func (o *orderedBitmap[T]) CheckedRemove(index T) bool {
 	o.order.Remove(o.elements[index])
 	delete(o.elements, index)
 	return true
+}
+
+func (o *orderedBitmap[T]) RangeCardinality(start, end T) uint64 {
+	return o.bitmap.RangeCardinality(start, end)
 }

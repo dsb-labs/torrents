@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"sync"
 
 	g "github.com/anacrolix/generics"
 	"github.com/pkg/errors"
@@ -13,11 +12,23 @@ import (
 
 type Decoder struct {
 	R *bufio.Reader
-	// This must return *[]byte where the slices can fit data for piece messages. I think we store
-	// *[]byte in the pool to avoid an extra allocation every time we put the slice back into the
-	// pool. The chunk size should not change for the life of the decoder.
-	Pool      *sync.Pool
+	// Provides reusable buffers for piece message data. Get must return a *[]byte whose slice can fit
+	// piece data (we store *[]byte to avoid an allocation when returning slices to the pool). The
+	// chunk size should not change for the life of the decoder. May be nil, in which case piece
+	// buffers are freshly allocated.
+	Pool      ChunkBufferPool
 	MaxLength Integer // TODO: Should this include the length header or not?
+	// Reused across Decode calls, which are serial per connection, so the per-message readers do
+	// not allocate.
+	dr decodeReader
+	er expectReader
+}
+
+// ChunkBufferPool sources reusable buffers for piece message data. Buffers are *[]byte so they can
+// be returned to the pool without allocating a slice header.
+type ChunkBufferPool interface {
+	Get() *[]byte
+	Put(*[]byte)
 }
 
 // This limits reads to the length of a message, returning io.EOF when the end of the message bytes
@@ -43,6 +54,13 @@ func (dr *decodeReader) ReadByte() (c byte, err error) {
 		dr.lr.N--
 	}
 	return
+}
+
+// readInteger reads a big-endian Integer from within the message without a scratch buffer.
+func (dr *decodeReader) readInteger(i *Integer) error {
+	n, err := readBufferedInteger(dr.br, dr.lr.N, i)
+	dr.lr.N -= int64(n)
+	return err
 }
 
 func (dr *decodeReader) Read(p []byte) (n int, err error) {
@@ -72,6 +90,14 @@ func (er expectReader) ReadByte() (c byte, err error) {
 	return
 }
 
+func (er expectReader) readInteger(i *Integer) error {
+	err := er.dr.readInteger(i)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 func (er expectReader) Read(p []byte) (n int, err error) {
 	n, err = er.dr.Read(p)
 	if err == io.EOF {
@@ -87,10 +113,9 @@ func (er expectReader) UnreadLength() int64 {
 // io.EOF is returned if the source terminates cleanly on a message boundary. TODO: Raise error
 // level for protocol errors, log them, or add an error type.
 func (d *Decoder) Decode(msg *Message) (err error) {
-	var dr decodeReader
 	{
 		var length Integer
-		err = length.Read(d.R)
+		_, err = readBufferedInteger(d.R, 4, &length)
 		if err != nil {
 			return fmt.Errorf("reading message length: %w", err)
 		}
@@ -101,15 +126,16 @@ func (d *Decoder) Decode(msg *Message) (err error) {
 			msg.Keepalive = true
 			return
 		}
-		dr.Init(d.R, int64(length))
+		d.dr.Init(d.R, int64(length))
 	}
-	r := expectReader{&dr}
+	d.er.dr = &d.dr
+	r := &d.er
 	c, err := r.ReadByte()
 	if err != nil {
 		return
 	}
 	msg.Type = MessageType(c)
-	err = readMessageAfterType(msg, &r, d.Pool)
+	err = readMessageAfterType(msg, r, d.Pool)
 	if err != nil {
 		err = fmt.Errorf("reading fields for message type %v: %w", msg.Type, err)
 		return
@@ -120,14 +146,14 @@ func (d *Decoder) Decode(msg *Message) (err error) {
 	return
 }
 
-func readMessageAfterType(msg *Message, r *expectReader, piecePool *sync.Pool) (err error) {
+func readMessageAfterType(msg *Message, r *expectReader, piecePool ChunkBufferPool) (err error) {
 	switch msg.Type {
 	case Choke, Unchoke, Interested, NotInterested, HaveAll, HaveNone:
 	case Have, AllowedFast, Suggest:
-		err = msg.Index.Read(r)
+		err = r.readInteger(&msg.Index)
 	case Request, Cancel, Reject:
 		for _, data := range []*Integer{&msg.Index, &msg.Begin, &msg.Length} {
-			err = data.Read(r)
+			err = r.readInteger(data)
 			if err != nil {
 				break
 			}
@@ -138,7 +164,7 @@ func readMessageAfterType(msg *Message, r *expectReader, piecePool *sync.Pool) (
 		msg.Bitfield = unmarshalBitfield(b)
 	case Piece:
 		for _, pi := range []*Integer{&msg.Index, &msg.Begin} {
-			err = pi.Read(r)
+			err = r.readInteger(pi)
 			if err != nil {
 				return
 			}
@@ -147,11 +173,15 @@ func readMessageAfterType(msg *Message, r *expectReader, piecePool *sync.Pool) (
 		if piecePool == nil {
 			msg.Piece = make([]byte, dataLen)
 		} else {
-			msg.Piece = *piecePool.Get().(*[]byte)
+			ptr := piecePool.Get()
+			msg.Piece = *ptr
 			if int64(cap(msg.Piece)) < dataLen {
+				piecePool.Put(ptr)
 				return errors.New("piece data longer than expected")
 			}
 			msg.Piece = msg.Piece[:dataLen]
+			// Hand the pooled pointer to the consumer so it can be returned without re-boxing.
+			msg.PiecePtr = ptr
 		}
 		_, err = io.ReadFull(r, msg.Piece)
 	case Extended:

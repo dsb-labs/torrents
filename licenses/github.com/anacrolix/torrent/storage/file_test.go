@@ -26,6 +26,7 @@ func TestShortFile(t *testing.T) {
 	}
 	ts, err := s.OpenTorrent(context.Background(), info, metainfo.Hash{})
 	qt.Assert(t, qt.IsNil(err))
+	defer ts.Close()
 	f, err := os.Create(filepath.Join(td, "a"))
 	qt.Assert(t, qt.IsNil(err))
 	err = f.Truncate(1)
@@ -39,5 +40,19 @@ func TestShortFile(t *testing.T) {
 	case nil, io.EOF:
 	default:
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// The memory mapped implementation faults when a mapped file is replaced or
+// truncated by something else, so clients that share their files with another
+// writer need a way to ask for the classic one.
+func TestDisableMmapSelectsTheClassicFileIo(t *testing.T) {
+	if _, ok := (NewFileClientOpts{DisableMmap: true}).fileIo().(*classicFileIo); !ok {
+		t.Fatalf("DisableMmap gives %T, want the classic file io", (NewFileClientOpts{DisableMmap: true}).fileIo())
+	}
+	def := NewFileClientOpts{}.fileIo()
+	if _, ok := def.(*classicFileIo); ok != (os.Getenv("TORRENT_STORAGE_DEFAULT_FILE_IO") == "classic") {
+		t.Fatalf("default file io is %T, which does not follow TORRENT_STORAGE_DEFAULT_FILE_IO=%q",
+			def, os.Getenv("TORRENT_STORAGE_DEFAULT_FILE_IO"))
 	}
 }

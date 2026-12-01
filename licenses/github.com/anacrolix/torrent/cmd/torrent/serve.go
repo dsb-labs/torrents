@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 
-	"github.com/anacrolix/bargle"
+	"github.com/anacrolix/bargle/v2"
 	"github.com/anacrolix/log"
 
 	"github.com/anacrolix/torrent"
@@ -14,13 +14,14 @@ import (
 	"github.com/anacrolix/torrent/storage"
 )
 
-func serve() (cmd bargle.Command) {
+func serveCmd(p *bargle.Parser) action {
 	var filePaths []string
-	cmd.Positionals = append(cmd.Positionals, &bargle.Positional{
-		Value: bargle.AutoUnmarshaler(&filePaths),
-	})
-	cmd.Desc = "creates and seeds a torrent from a filepath"
-	cmd.DefaultAction = func() error {
+	paths := bargle.Positionals(
+		"file path",
+		bargle.AppendSlice(&filePaths, bargle.BuiltinUnmarshaler[string]))
+	bargle.ParseAll(p, paths)
+	p.Require(paths)
+	return func() error {
 		cfg := torrent.NewDefaultClientConfig()
 		cfg.Seed = true
 		cl, err := torrent.NewClient(cfg)
@@ -77,9 +78,13 @@ func serve() (cmd bargle.Command) {
 				"udp://tracker.opentrackr.org:1337/announce",
 				"udp://tracker.openbittorrent.com:6969/announce",
 			}})
-			fmt.Printf("%v: %v\n", to, to.Metainfo().Magnet(&ih, &info))
+			toMi := to.Metainfo()
+			m, err := toMi.MagnetV2()
+			if err != nil {
+				return fmt.Errorf("creating magnet for %v: %w", to, err)
+			}
+			fmt.Printf("%v: %v\n", to, m)
 		}
 		select {}
 	}
-	return
 }

@@ -14,11 +14,13 @@ import (
 	g "github.com/anacrolix/generics"
 	analog "github.com/anacrolix/log"
 	"github.com/anacrolix/missinggo/v2/panicif"
+	"github.com/anacrolix/torrent/internal/amortize"
 	"github.com/anacrolix/torrent/internal/extracmp"
 	"github.com/anacrolix/torrent/internal/indexed"
 	"github.com/anacrolix/torrent/internal/mytimer"
 	"github.com/anacrolix/torrent/tracker"
 	trHttp "github.com/anacrolix/torrent/tracker/http"
+	"github.com/anacrolix/torrent/tracker/udp"
 )
 
 // Designed in a way to allow switching to an event model if required. If multiple slots are allowed
@@ -27,8 +29,12 @@ import (
 type regularTrackerAnnounceDispatcher struct {
 	torrentClient *Client
 	logger        *slog.Logger
+	slow          amortize.Value
 
 	trackerClients map[trackerAnnouncerKey]*trackerClientsValue
+	// UDP trackers share a socket per network, rather than holding one each for the life of the
+	// Client.
+	udpSockets     map[string]*udp.Socket
 	announceStates map[torrentTrackerAnnouncerKey]*announceState
 	// Save torrents so we can fetch announce request fields even when the torrent Client has
 	// dropped it. We should just prefer to remember the fields we need. Ideally this would map all
@@ -40,15 +46,22 @@ type regularTrackerAnnounceDispatcher struct {
 	announceData indexed.Map[torrentTrackerAnnouncerKey, nextAnnounceInput]
 	// Announcing sorted by url then priority.
 	announceIndex indexed.Index[nextAnnounceRecord]
-	overdueIndex  indexed.Index[nextAnnounceRecord]
+	// overdue, when, url, ih
+	overdueIndex indexed.Index[nextAnnounceRecord]
 
+	// url -> remaining next announce record + tracker (url) request concurrency
 	trackerAnnounceHead indexed.Table[trackerAnnounceHeadRecord]
-	nextAnnounce        indexed.Index[trackerAnnounceHeadRecord]
+	// trackerAnnounceHead sorted by tracker requests, announce input, key...
+	nextAnnounce indexed.Index[trackerAnnounceHeadRecord]
 
 	infohashAnnouncing indexed.Map[shortInfohash, infohashConcurrency]
 	trackerAnnouncing  indexed.Map[trackerAnnouncerKey, int]
-	timer              mytimer.Timer
+
+	timer                      mytimer.Timer
+	pendingTorrentInputUpdates map[*Torrent]struct{}
 }
+
+type announceDataRow = indexed.Pair[torrentTrackerAnnouncerKey, nextAnnounceInput]
 
 type trackerAnnounceHeadRecord struct {
 	trackerRequests int // Count of active concurrent requests to a given tracker.
@@ -79,21 +92,63 @@ func nextAnnounceInputMin() (ret nextAnnounceInput) {
 func (me *regularTrackerAnnounceDispatcher) init(client *Client) {
 	me.torrentClient = client
 	me.logger = client.slogger
+	me.initTables()
+	g.MakeMap(&me.pendingTorrentInputUpdates)
+	me.initTimer()
+	client.onClose = append(client.onClose, me.closeUdpSockets)
+}
+
+// Returns the shared socket for UDP trackers on the given network, creating it if necessary. The
+// socket doesn't open a conn until it's used.
+func (me *regularTrackerAnnounceDispatcher) udpSocket(network string, config *ClientConfig, logger *slog.Logger) *udp.Socket {
+	if s, ok := me.udpSockets[network]; ok {
+		return s
+	}
+	s := &udp.Socket{
+		Network:      network,
+		ListenPacket: config.TrackerListenPacket,
+		Logger:       logger.With("udpTrackerNetwork", network),
+	}
+	g.MakeMapIfNil(&me.udpSockets)
+	me.udpSockets[network] = s
+	return s
+}
+
+func (me *regularTrackerAnnounceDispatcher) closeUdpSockets() {
+	for _, s := range me.udpSockets {
+		s.Close()
+	}
+}
+
+func (me *regularTrackerAnnounceDispatcher) initTables() {
 	me.announceData.Init(torrentTrackerAnnouncerKey.Compare)
 	me.announceData.SetMinRecord(torrentTrackerAnnouncerKey{})
-	// This is super pedantic, we're checking distinct root tables are synced with each other. In
-	// this case there's a trigger in infohashAnnouncing to update all the corresponding infohashes
-	// in announceData. Anytime announceData is changed, we check it's still up to date with
-	// infohashAnnouncing.
-	me.announceData.OnChange(func(old, new g.Option[indexed.Pair[torrentTrackerAnnouncerKey, nextAnnounceInput]]) {
+	me.announceData.AddInsteadOf(
+		func(old, new g.Option[announceDataRow]) g.Option[announceDataRow] {
+			if new.Ok {
+				new.Value.Right.overdue = new.Value.Right.When.Compare(time.Now()) <= 0
+			}
+			return new
+		})
+	// These are logic checks, and so are the first registered triggers.
+	me.announceData.OnValueChange(func(key torrentTrackerAnnouncerKey, old, new g.Option[nextAnnounceInput]) {
 		if !new.Ok {
 			return
 		}
+		// This should be impossible now, we're updating overdue in the insteadOf.
+		if new.Value.overdue && new.Value.When.After(time.Now()) && !new.Value.active {
+			panic(fmt.Sprint(key, old, new))
+		}
+		// This is super pedantic, we're checking distinct root tables are synced with each other. In
+		// this case there's a trigger in infohashAnnouncing to update all the corresponding infohashes
+		// in announceData. Anytime announceData is changed, we check it's still up to date with
+		// infohashAnnouncing.
+
 		// Due to trigger chains that result in announceData being updated *for unrelated fields*,
 		// the check occurred prematurely while updating announceData. The fix is to update all
-		// indexes, then to do triggers. This is massive overkill for this project right now.
-		actual := new.Value.Right.infohashActive
-		key := new.Value.Left
+		// indexes, then to do triggers. This is massive overkill for this project right now. TODO:
+		// This is probably doable now.
+		actual := new.Value.infohashActive
 		expected := g.OptionFromTuple(me.infohashAnnouncing.Get(key.ShortInfohash)).Value.count
 		if actual != expected {
 			me.logger.Debug(
@@ -143,7 +198,7 @@ func (me *regularTrackerAnnounceDispatcher) init(client *Client) {
 		if old.Ok {
 			me.updateTrackerAnnounceHead(old.Value.Left.url)
 		}
-		if new.Ok {
+		if new.Ok && (!old.Ok || old.Value.Left.url != new.Value.Left.url) {
 			me.updateTrackerAnnounceHead(new.Value.Left.url)
 		}
 	})
@@ -180,16 +235,26 @@ func (me *regularTrackerAnnounceDispatcher) init(client *Client) {
 		}
 	})
 	me.trackerAnnouncing.Init(cmp.Compare)
+	me.trackerAnnouncing.AddInsteadOf(func(old, new g.Option[indexed.Pair[trackerAnnouncerKey, int]]) g.Option[indexed.Pair[trackerAnnouncerKey, int]] {
+		if new.UnwrapOrZeroValue().Right == 0 {
+			new.SetNone()
+		}
+		return new
+	})
 	me.trackerAnnouncing.OnValueChange(func(key trackerAnnouncerKey, old, new g.Option[int]) {
 		panicif.GreaterThan(new.Value, maxConcurrentAnnouncesPerTracker)
 		me.updateTrackerAnnounceHead(key)
-		// This could be modified to use "instead of" triggers, or alter the new value in a before
-		// or something.
-		if new.Value == 0 {
-			me.trackerAnnouncing.Delete(key)
-		}
 	})
-	me.timer.Init(time.Now(), me.timerFunc)
+}
+
+func (me *regularTrackerAnnounceDispatcher) initTimer() {
+	me.timer.Init(mytimer.Immediate(), me.timerFunc)
+}
+
+func (me *regularTrackerAnnounceDispatcher) initTimerNoop() {
+	me.timer.Init(mytimer.Immediate(), func() mytimer.TimeValue {
+		return mytimer.Never()
+	})
 }
 
 // Updates the derived tracker announce head table.
@@ -197,7 +262,6 @@ func (me *regularTrackerAnnounceDispatcher) updateTrackerAnnounceHead(url tracke
 	new := me.getTrackerNextAnnounce(url)
 	if new.Ok {
 		tr := g.OptionFromTuple(me.trackerAnnouncing.Get(url)).Value
-		//fmt.Printf("tracker %v has %v announces\n", url, tr)
 		me.trackerAnnounceHead.CreateOrReplace(trackerAnnounceHeadRecord{
 			trackerRequests:    tr,
 			nextAnnounceRecord: new.Unwrap(),
@@ -236,14 +300,19 @@ type infohashConcurrency struct {
 	count int
 }
 
-// Picks the best announce for a given tracker, and applies filters from announce concurrency limits.
-func (me *regularTrackerAnnounceDispatcher) getTrackerNextAnnounce(key trackerAnnouncerKey) (_ g.Option[nextAnnounceRecord]) {
+// Picks the best announce with a deadline for a given tracker.
+func (me *regularTrackerAnnounceDispatcher) getTrackerNextAnnounce(key trackerAnnouncerKey) (ret g.Option[nextAnnounceRecord]) {
 	panicif.NotEq(me.announceIndex.Len(), me.announceData.Len())
 	gte := me.announceIndex.MinRecord()
 	gte.url = key
-	return indexed.IterClusteredWhere(me.announceIndex, gte, func(r nextAnnounceRecord) bool {
-		return r.url == key
-	}).First()
+	ret = me.announceIndex.GetGte(gte)
+	if !ret.Ok {
+		return
+	}
+	if ret.Value.active || ret.Value.url != key {
+		ret.SetNone()
+	}
+	return
 }
 
 var nextAnnounceRecordCols = []any{
@@ -298,7 +367,11 @@ func (me *regularTrackerAnnounceDispatcher) putNextAnnounceRecordCols(
 	t := me.torrentFromShortInfohash(r.ShortInfohash)
 	progress := "dropped"
 	if t != nil {
-		progress = fmt.Sprintf("%d%%", int(100*t.progressUnitFloat()))
+		if t.haveInfo() {
+			progress = fmt.Sprintf("%d%%", int(100*t.progressUnitFloat()))
+		} else {
+			progress = "noinfo"
+		}
 	}
 	tab.cols(
 		r.url,
@@ -319,7 +392,7 @@ func (me *regularTrackerAnnounceDispatcher) putNextAnnounceRecordCols(
 func (me *regularTrackerAnnounceDispatcher) writeStatus(w io.Writer) {
 	sw := statusWriter{w: w}
 	// TODO: Print active announces
-	sw.f("timer next: %v\n", time.Until(me.timer.When()))
+	sw.f("timer next: %v\n", time.Until(me.timer.When().Time))
 	sw.f("Next announces:\n")
 	for sw := range indented(sw) {
 		me.printNextAnnounceRecordTable(sw, me.announceIndex)
@@ -327,6 +400,13 @@ func (me *regularTrackerAnnounceDispatcher) writeStatus(w io.Writer) {
 	fmt.Fprintln(sw, "Next announces")
 	for sw := range sw.indented() {
 		me.printNextAnnounceTable(sw, me.nextAnnounce)
+	}
+}
+
+func (me *regularTrackerAnnounceDispatcher) dumpOverdueIndex(now time.Time) {
+	for r := range me.overdueIndex.Iter {
+		key := r.torrentTrackerAnnouncerKey
+		fmt.Println(key, r.overdue, r.When, now)
 	}
 }
 
@@ -341,7 +421,8 @@ func (me *regularTrackerAnnounceDispatcher) updateOverdue() {
 	end.overdue = false
 	end.When = now.Add(1)
 
-	// This stops recursive thrashing while we pivot on a fixed now.
+	// This stops recursive use while we pivot on a fixed now. We commit to the full update key
+	// set now.
 	var updateKeys []torrentTrackerAnnouncerKey
 	for r := range indexed.IterRange(me.overdueIndex, start, end) {
 		updateKeys = append(updateKeys, r.torrentTrackerAnnouncerKey)
@@ -352,9 +433,7 @@ func (me *regularTrackerAnnounceDispatcher) updateOverdue() {
 		panicif.False(me.announceData.Update(
 			key,
 			func(value nextAnnounceInput) nextAnnounceInput {
-				// For recursive updates, we make sure to monotonically progress state. (Now always
-				// forward, so we are always agreeing with other instances of updateOverdue).
-				value.overdue = value.When.Compare(time.Now()) <= 0
+				// Let the insteadOf trigger update overdue for.
 				return value
 			},
 		).Exists)
@@ -370,19 +449,33 @@ func (me *regularTrackerAnnounceDispatcher) timerFunc() mytimer.TimeValue {
 
 // The progress method, called by the timer.
 func (me *regularTrackerAnnounceDispatcher) step() mytimer.TimeValue {
+	if len(me.pendingTorrentInputUpdates) != 0 {
+		started := time.Now()
+		inputs := len(me.pendingTorrentInputUpdates)
+		for t := range me.pendingTorrentInputUpdates {
+			me.updateTorrentInput(t)
+			delete(me.pendingTorrentInputUpdates, t)
+		}
+		since := time.Since(started)
+		if since >= 20*time.Millisecond && me.slow.Try() {
+			me.logger.Warn("updating torrent inputs was slow", "took", since, "torrents", inputs)
+		}
+	}
 	me.dispatchAnnounces()
 	// We *are* the Sen... Timer.
 	return me.nextTimerDelay()
 }
 
-func (me *regularTrackerAnnounceDispatcher) addKey(key torrentTrackerAnnouncerKey) {
+func (me *regularTrackerAnnounceDispatcher) addKey(key torrentTrackerAnnouncerKey) bool {
 	if me.announceData.ContainsKey(key) {
-		return
+		return true
 	}
 	t := me.torrentFromShortInfohash(key.ShortInfohash)
 	if t == nil {
-		// Crude, but the torrent was already dropped. We probably called AddTrackers late.
-		return
+		// Crude, but the torrent was already dropped. We probably called AddTrackers late. The
+		// caller must not record the key in that case, or updateTorrentInput will panic on the
+		// missing announceData entry.
+		return false
 	}
 	g.MakeMapIfNil(&me.torrentForAnnounceRequests)
 	// This can be duplicated when there's multiple trackers for a short infohash. That's fine.
@@ -398,6 +491,7 @@ func (me *regularTrackerAnnounceDispatcher) addKey(key torrentTrackerAnnouncerKe
 		infohashActive:         g.OptionFromTuple(me.infohashAnnouncing.Get(key.ShortInfohash)).Value.count,
 	})
 	me.updateTimer()
+	return true
 }
 
 // Returns nil if the torrent was dropped.
@@ -409,6 +503,10 @@ const maxConcurrentAnnouncesPerTracker = 2
 
 // Returns true if an announce was dispatched and should be tried again.
 func (me *regularTrackerAnnounceDispatcher) dispatchAnnounces() {
+	// Should only need to do this once, and only here: By moving the overdue forward, we ignore
+	// "When" for anything that's ready. We also don't block so time shouldn't advance meaningfully
+	// while we perform dispatching.
+	me.updateOverdue()
 	for {
 		next := me.getNextAnnounce()
 		if !next.Ok {
@@ -430,8 +528,13 @@ func (me *regularTrackerAnnounceDispatcher) dispatchAnnounces() {
 		if !next.Value.overdue {
 			break
 		}
-		panicif.True(next.Value.When.After(time.Now()))
-		panicif.True(next.Value.active)
+		// Pretty sure active stuff shouldn't even be yielded here. Let's check the original
+		// assertions for now.
+		now := time.Now()
+		if next.Value.active || next.Value.When.After(now) {
+			me.dumpOverdueIndex(now)
+			panic(fmt.Sprintf("bad next announce (now=%v): %#v", now, next.Value))
+		}
 		me.startAnnounce(next.Value.torrentTrackerAnnouncerKey)
 	}
 }
@@ -439,18 +542,23 @@ func (me *regularTrackerAnnounceDispatcher) dispatchAnnounces() {
 func (me *regularTrackerAnnounceDispatcher) startAnnounce(key torrentTrackerAnnouncerKey) {
 	next, ok := me.announceData.Get(key)
 	panicif.False(ok)
-	panicif.False(me.announceData.Update(key, func(r nextAnnounceInput) nextAnnounceInput {
-		panicif.True(r.active)
-		r.active = true
-		return r
-	}).Exists)
+	panicif.NotEq(
+		me.announceData.Update(key, func(r nextAnnounceInput) nextAnnounceInput {
+			panicif.True(r.active)
+			r.active = true
+			return r
+		}),
+		indexed.UpdateResult{
+			Exists:  true,
+			Changed: true,
+		},
+	)
 	me.alterInfohashConcurrency(key.ShortInfohash, func(existing int) int {
 		return existing + 1
 	})
 	me.trackerAnnouncing.UpdateOrCreate(key.url, func(i int) int {
 		return i + 1
 	})
-	me.updateTrackerAnnounceHead(key.url)
 	go me.singleAnnounceAttempter(key, next.AnnounceEvent)
 }
 
@@ -489,7 +597,6 @@ func (me *regularTrackerAnnounceDispatcher) syncAnnounceState(key torrentTracker
 
 func (me *regularTrackerAnnounceDispatcher) updateTorrentInput(t *Torrent) {
 	input := me.makeTorrentInput(t)
-	changed := false
 	for key := range t.regularTrackerAnnounceState {
 		panicif.Zero(key.url)
 		panicif.Zero(key.ShortInfohash)
@@ -504,17 +611,15 @@ func (me *regularTrackerAnnounceDispatcher) updateTorrentInput(t *Torrent) {
 			},
 		)
 		panicif.False(res.Exists)
-		changed = changed || res.Changed
-	}
-	// 'Twould be better to have a change trigger on nextAnnounce, but I'm in a hurry.
-	if changed {
-		me.updateTimer()
 	}
 }
 
 func (me *regularTrackerAnnounceDispatcher) nextTimerDelay() mytimer.TimeValue {
+	if len(me.pendingTorrentInputUpdates) != 0 {
+		return mytimer.Immediate()
+	}
 	next := me.getNextAnnounce()
-	return next.Value.When
+	return mytimer.FromTime(next.Value.When)
 }
 
 func (me *regularTrackerAnnounceDispatcher) updateTimer() {
@@ -537,6 +642,7 @@ func (me *regularTrackerAnnounceDispatcher) singleAnnounceAttempter(key torrentT
 			state.Err = errors.New("announce skipped: Torrent GCed")
 			state.lastAttemptCompleted = time.Now()
 		})
+		me.updateTimer()
 	} else {
 		me.singleAnnounce(key, event, logger, t)
 	}
@@ -552,11 +658,13 @@ func (me *regularTrackerAnnounceDispatcher) singleAnnounce(
 	// A logger that includes the nice torrent group so we know what the announce is for.
 	logger = logger.With(t.slogGroup())
 	req := t.announceRequest(event, key.ShortInfohash)
+	// Taken under the lock, since adding a tracker adds to trackerClients.
+	tc := me.trackerClients[key.url].client
 	me.torrentClient.unlock()
 	ctx, cancel := context.WithTimeout(context.TODO(), tracker.DefaultTrackerAnnounceTimeout)
 	defer cancel()
 	logger.Debug("announcing", "req", req)
-	resp, err := me.trackerClients[key.url].client.Announce(ctx, req, me.getAnnounceOpts())
+	resp, err := tc.Announce(ctx, req, me.getAnnounceOpts())
 	now := time.Now()
 	{
 		level := slog.LevelDebug
@@ -571,12 +679,16 @@ func (me *regularTrackerAnnounceDispatcher) singleAnnounce(
 	me.updateAnnounceState(key, func(state *announceState) {
 		state.Err = err
 		state.lastAttemptCompleted = now
-		if err == nil {
+		if err != nil {
+			state.consecutiveFailures++
+		} else {
+			state.consecutiveFailures = 0
 			state.lastOk = lastAnnounceOk{
 				AnnouncedEvent: req.Event,
-				Interval:       time.Duration(resp.Interval) * time.Second,
-				NumPeers:       len(resp.Peers),
-				Completed:      now,
+				// The tracker controls this. Don't let it make us reannounce in a tight loop.
+				Interval:  max(time.Duration(resp.Interval)*time.Second, minAnnounceInterval),
+				NumPeers:  len(resp.Peers),
+				Completed: now,
 			}
 			if req.Event == tracker.Completed {
 				state.sentCompleted = true
@@ -613,7 +725,7 @@ func (me *regularTrackerAnnounceDispatcher) getAnnounceOpts() trHttp.AnnounceOpt
 
 // Picks the most eligible announce then filters it if it's not allowed.
 func (me *regularTrackerAnnounceDispatcher) getNextAnnounce() (_ g.Option[nextAnnounceRecord]) {
-	me.updateOverdue()
+	// Next announce sorts first on tracker requests, so we can't starve ourselves here I think.
 	v, ok := me.nextAnnounce.GetFirst()
 	ok = ok && !v.active && v.trackerRequests < maxConcurrentAnnouncesPerTracker
 	return g.OptionFromTuple(v.nextAnnounceRecord, ok)
@@ -655,11 +767,12 @@ var eventOrdering = map[tracker.AnnounceEvent]int{
 	tracker.None:      -1, // Regular maintenance
 }
 
-func overdueIndexCompare(a, b nextAnnounceRecord) int {
-	return cmp.Or(
-		compareOverdue(a.nextAnnounceInput, b.nextAnnounceInput),
-		a.torrentTrackerAnnouncerKey.Compare(b.torrentTrackerAnnouncerKey),
-	)
+func overdueIndexCompare(a, b nextAnnounceRecord) (ret int) {
+	ret = compareOverdue(a.nextAnnounceInput, b.nextAnnounceInput)
+	if ret != 0 {
+		return
+	}
+	return a.torrentTrackerAnnouncerKey.Compare(b.torrentTrackerAnnouncerKey)
 }
 
 func compareOverdue(a, b nextAnnounceInput) int {
@@ -753,7 +866,8 @@ func (me *regularTrackerAnnounceDispatcher) nextAnnounceEvent(key torrentTracker
 		if state.Err == nil || when.IsZero() {
 			return
 		}
-		minWhen := state.lastAttemptCompleted.Add(time.Minute)
+		minWhen := state.lastAttemptCompleted.Add(
+			me.torrentClient.config.failedAnnounceInterval(state.consecutiveFailures))
 		if when.Before(minWhen) {
 			when = minWhen
 		}
@@ -769,6 +883,9 @@ func (me *regularTrackerAnnounceDispatcher) nextAnnounceEvent(key torrentTracker
 	return tracker.None, lastOk.Completed.Add(lastOk.Interval)
 }
 
+// The shortest reannounce interval we accept from a tracker.
+const minAnnounceInterval = time.Minute
+
 type lastAnnounceOk struct {
 	AnnouncedEvent tracker.AnnounceEvent
 	Interval       time.Duration
@@ -780,23 +897,29 @@ type announceState struct {
 	lastOk               lastAnnounceOk
 	Err                  error
 	lastAttemptCompleted time.Time
+	// Announces that failed in a row, for the retry interval. Reset by the next one that works.
+	consecutiveFailures int
 	// Has ever sent completed event. Should only be sent once.
 	sentCompleted bool
 }
 
-func (cl *Client) startTrackerAnnouncer(u *url.URL, urlStr trackerAnnouncerKey) {
-	cl.regularTrackerAnnounceDispatcher.initTrackerClient(u, urlStr, cl.config, cl.logger)
+func (cl *Client) startTrackerAnnouncer(u *url.URL, urlStr trackerAnnouncerKey) error {
+	return cl.regularTrackerAnnounceDispatcher.initTrackerClient(u, urlStr, cl.config, cl.slogger)
 }
 
 func (me *regularTrackerAnnounceDispatcher) initTrackerClient(
 	u *url.URL,
 	urlStr trackerAnnouncerKey,
 	config *ClientConfig,
-	logger analog.Logger,
-) {
+	logger *slog.Logger,
+) error {
 	panicif.NotEq(u.String(), string(urlStr))
 	if g.MapContains(me.trackerClients, urlStr) {
-		return
+		return nil
+	}
+	// Need deep copy
+	if u.User != nil {
+		return errors.New("tracker urls with user info are not supported")
 	}
 	// Parts of the old Announce code, here for reference, to help with mapping configuration to the
 	// new global client tracker implementation.
@@ -848,19 +971,26 @@ func (me *regularTrackerAnnounceDispatcher) initTrackerClient(
 			HttpRequestDirector: me.HttpRequestDirector,
 		})
 	*/
+	var udpSocket *udp.Socket
+	switch u.Scheme {
+	case "udp", "udp4", "udp6":
+		udpSocket = me.udpSocket(u.Scheme, config, logger)
+	}
 	tc, err := tracker.NewClient(string(urlStr), tracker.NewClientOpts{
 		Http: trHttp.NewClientOpts{
-			Proxy:       config.HTTPProxy,
-			DialContext: config.TrackerDialContext,
-			ServerName:  u.Hostname(),
+			Proxy:              config.HTTPProxy,
+			DialContext:        config.TrackerDialContext,
+			ServerName:         u.Hostname(),
+			InsecureSkipVerify: config.TrackerInsecureSkipVerify,
 		},
 		UdpNetwork:   u.Scheme,
-		Logger:       logger.WithContextValue(fmt.Sprintf("tracker client for %q", urlStr)),
+		Slogger:      logger.With("trackerUrl", string(urlStr)),
 		ListenPacket: config.TrackerListenPacket,
+		UdpSocket:    udpSocket,
 	})
-	panicif.Err(err)
-	// Need deep copy
-	panicif.NotNil(u.User)
+	if err != nil {
+		return err
+	}
 	//ta := &regularTrackerAnnounceDispatcher{
 	//	trackerClient: tc,
 	//	torrentClient: cl,
@@ -875,10 +1005,26 @@ func (me *regularTrackerAnnounceDispatcher) initTrackerClient(
 	g.MakeMapIfNil(&me.trackerClients)
 	// TODO: Put the urlHost from here.
 	g.MapMustAssignNew(me.trackerClients, urlStr, &value)
+	return nil
 }
 
 // Returns nil if the Torrent has been GCd. Use this lazily as a way to stop caring about announcing
 // something, if we don't get to sending Completed or error in time.
 func (me *regularTrackerAnnounceDispatcher) getTorrentForAnnounceRequest(ih shortInfohash) *Torrent {
 	return g.MapMustGet(me.torrentForAnnounceRequests, ih).Value()
+}
+
+func (me *regularTrackerAnnounceDispatcher) pendTorrentInputUpdate(t *Torrent) {
+	// With trackers disabled there is nothing to announce, and the dispatcher timer can never
+	// run again, so a pending update would retain the torrent indefinitely.
+	if t.cl.config.DisableTrackers {
+		return
+	}
+	if g.MapContains(me.pendingTorrentInputUpdates, t) {
+		return
+	}
+	me.pendingTorrentInputUpdates[t] = struct{}{}
+	// The timer may be waiting for a regular announce far in the future. Bring it forward so the
+	// update, such as a dropped torrent's Stopped announce, isn't held back until then.
+	me.updateTimer()
 }

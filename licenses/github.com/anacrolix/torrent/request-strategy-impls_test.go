@@ -2,13 +2,11 @@ package torrent
 
 import (
 	"context"
-	"io"
-	"runtime"
 	"testing"
+	"weak"
 
 	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/missinggo/v2/iter"
-	"github.com/davecgh/go-spew/spew"
 	"github.com/go-quicktest/qt"
 
 	requestStrategy "github.com/anacrolix/torrent/internal/request-strategy"
@@ -17,20 +15,19 @@ import (
 	infohash_v2 "github.com/anacrolix/torrent/types/infohash-v2"
 )
 
-func makeRequestStrategyPiece(t requestStrategy.Torrent) requestStrategy.Piece {
-	return t.Piece(0)
-}
+// Assigned to keep the result alive so the call below isn't optimised away, without itself
+// allocating.
+var requestStrategyResultSink bool
 
 func TestRequestStrategyPieceDoesntAlloc(t *testing.T) {
-	akshalTorrent := &Torrent{pieces: make([]Piece, 1)}
-	rst := requestStrategyTorrent{akshalTorrent}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	p := makeRequestStrategyPiece(rst)
-	runtime.ReadMemStats(&after)
-	qt.Assert(t, qt.Equals(before.HeapAlloc, after.HeapAlloc))
-	// We have to use p, or it gets optimized away.
-	spew.Fdump(io.Discard, p)
+	akshalTorrent := &Torrent{pieces: make([]pieceState, 1)}
+	// Query through the interface, as the request strategy does. Piece is now an index-based call
+	// returning a bool, so no per-piece value is boxed and nothing is allocated.
+	var input requestStrategy.Torrent = requestStrategyTorrent{akshalTorrent}
+	allocs := testing.AllocsPerRun(10, func() {
+		requestStrategyResultSink = input.PieceRequest(0)
+	})
+	qt.Assert(t, qt.Equals(allocs, 0.0))
 }
 
 type storagePiece struct {
@@ -79,6 +76,51 @@ func (s *storageClient) OpenTorrent(
 	}, nil
 }
 
+func TestRequestCandidateLimitSkipsRequestsHeldByOtherPeers(t *testing.T) {
+	cl := newTestingClient(t)
+	tor, new := cl.AddTorrentOpt(AddTorrentOpts{
+		InfoHash: testingTorrentInfoHash,
+		Storage:  &storageClient{},
+	})
+	qt.Assert(t, qt.IsTrue(new))
+	const (
+		pieceLength = 256 << 10
+		numPieces   = 4
+	)
+	qt.Assert(t, qt.IsNil(tor.setInfoUnlocked(&metainfo.Info{
+		Pieces:      make([]byte, numPieces*metainfo.HashSize),
+		PieceLength: pieceLength,
+		Length:      pieceLength * numPieces,
+	})))
+
+	requestingPeer := cl.newConnection(nil, newConnectionOpts{network: "test"})
+	requestingPeer.setTorrent(tor)
+	holdingPeer := cl.newConnection(nil, newConnectionOpts{network: "test"})
+	holdingPeer.setTorrent(tor)
+	requestingPeer.onPeerHasAllPiecesNoTriggers()
+	requestingPeer.peerChoking = false
+
+	tor.cl.lock()
+	for i := 0; i < tor.numPieces(); i++ {
+		tor.pieces[i].priority.Raise(PiecePriorityNormal)
+		tor.updatePiecePriorityNoRequests(i)
+	}
+	tor.cl.unlock()
+
+	limit := requestingPeer.requestCandidateLimit()
+	qt.Assert(t, qt.Equals(limit, 32))
+	for req := range RequestIndex(limit) {
+		holdingPeer.requestState.Requests.Add(req)
+		tor.requestState[req] = requestState{peer: weak.Make(holdingPeer)}
+	}
+
+	desired := requestingPeer.getDesiredRequestState()
+	qt.Assert(t, qt.HasLen(desired.Requests.requestIndexes, limit))
+	for _, req := range desired.Requests.requestIndexes {
+		qt.Check(t, qt.IsTrue(req >= RequestIndex(limit)), qt.Commentf("request %v is already held", req))
+	}
+}
+
 func BenchmarkRequestStrategy(b *testing.B) {
 	cl := newTestingClient(b)
 	storageClient := storageClient{}
@@ -104,10 +146,12 @@ func BenchmarkRequestStrategy(b *testing.B) {
 	qt.Assert(b, qt.IsNotNil(tor.storage))
 	const chunkSize = defaultChunkSize
 	peer.onPeerHasAllPiecesNoTriggers()
+	tor.cl.lock()
 	for i := 0; i < tor.numPieces(); i++ {
 		tor.pieces[i].priority.Raise(PiecePriorityNormal)
 		tor.updatePiecePriorityNoRequests(i)
 	}
+	tor.cl.unlock()
 	peer.peerChoking = false
 	for b.Loop() {
 		storageClient.completed = 0
@@ -132,7 +176,8 @@ func BenchmarkRequestStrategy(b *testing.B) {
 			remainingChunks := (numPieces - completed) * (pieceLength / chunkSize)
 			qt.Assert(b, qt.HasLen(rs.Requests.requestIndexes, min(
 				remainingChunks,
-				int(cl.config.MaxUnverifiedBytes/chunkSize))))
+				int(cl.config.MaxUnverifiedBytes/chunkSize),
+				peer.requestCandidateLimit())))
 		}
 	}
 }

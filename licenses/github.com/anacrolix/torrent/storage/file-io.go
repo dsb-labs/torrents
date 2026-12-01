@@ -16,10 +16,24 @@ type fileReader interface {
 	io.ReadCloser
 }
 
+// This gets clobbered by a hybrid mmap implementation if mmap is available.
+var defaultFileIo = func() fileIo {
+	return newClassicFileIo()
+}
+
 type fileIo interface {
-	openForSharedRead(name string) (sharedFileIf, error)
+	Close() error
+	closeWriters() (closedPaths []string, remaining int, err error)
+
+	openForSharedRead(name string) (sharableReader, error)
 	openForRead(name string) (fileReader, error)
 	openForWrite(name string, size int64) (fileWriter, error)
 	flush(name string, offset, nbytes int64) error
+	// Renames from to to. Fails with an error matching fs.ErrExist if to already exists.
 	rename(from, to string) error
+}
+
+type sharableReader interface {
+	io.ReaderAt
+	io.Closer
 }

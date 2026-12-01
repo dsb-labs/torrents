@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/anacrolix/generics"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,7 @@ func TestPieceRepository_Get(t *testing.T) {
 		repo := newTestPieceRepository(t)
 		key := testPieceKey(t, "2222222222222222222222222222222222222222", 7)
 
-		require.NoError(t, repo.Set(key, true))
+		require.NoError(t, repo.Set(key, generics.Some(true)))
 
 		got, err := repo.Get(key)
 		require.NoError(t, err)
@@ -39,7 +40,7 @@ func TestPieceRepository_Get(t *testing.T) {
 		repo := newTestPieceRepository(t)
 		key := testPieceKey(t, "3333333333333333333333333333333333333333", 0)
 
-		require.NoError(t, repo.Set(key, false))
+		require.NoError(t, repo.Set(key, generics.Some(false)))
 
 		got, err := repo.Get(key)
 		require.NoError(t, err)
@@ -55,8 +56,8 @@ func TestPieceRepository_Set(t *testing.T) {
 		repo := newTestPieceRepository(t)
 		key := testPieceKey(t, "4444444444444444444444444444444444444444", 12)
 
-		require.NoError(t, repo.Set(key, true))
-		require.NoError(t, repo.Set(key, false))
+		require.NoError(t, repo.Set(key, generics.Some(true)))
+		require.NoError(t, repo.Set(key, generics.Some(false)))
 
 		got, err := repo.Get(key)
 		require.NoError(t, err)
@@ -68,8 +69,8 @@ func TestPieceRepository_Set(t *testing.T) {
 		repo := newTestPieceRepository(t)
 		hash := "5555555555555555555555555555555555555555"
 
-		require.NoError(t, repo.Set(testPieceKey(t, hash, 0), true))
-		require.NoError(t, repo.Set(testPieceKey(t, hash, 1), false))
+		require.NoError(t, repo.Set(testPieceKey(t, hash, 0), generics.Some(true)))
+		require.NoError(t, repo.Set(testPieceKey(t, hash, 1), generics.Some(false)))
 
 		got, err := repo.Get(testPieceKey(t, hash, 0))
 		require.NoError(t, err)
@@ -78,6 +79,35 @@ func TestPieceRepository_Set(t *testing.T) {
 		got, err = repo.Get(testPieceKey(t, hash, 1))
 		require.NoError(t, err)
 		assert.False(t, got.Complete)
+	})
+
+	t.Run("none forgets the stored state", func(t *testing.T) {
+		db, err := database.Open(t.Context(), database.Config{
+			Logger: newTestLogger(t),
+			Path:   filepath.Join(t.TempDir(), "test.db"),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		repo := database.NewPieceRepository(db)
+		key := testPieceKey(t, "dddddddddddddddddddddddddddddddddddddddd", 3)
+
+		require.NoError(t, repo.Set(key, generics.Some(true)))
+		require.NoError(t, repo.Set(key, generics.None[bool]()))
+
+		got, err := repo.Get(key)
+		require.NoError(t, err)
+		assert.False(t, got.Ok, "none must not store a state")
+		assert.False(t, got.Complete)
+
+		require.NoError(t, repo.Set(key, generics.None[bool]()), "none on a missing row must not fail")
+
+		reloaded := database.NewPieceRepository(db)
+		require.NoError(t, reloaded.Load(t.Context()))
+
+		got, err = reloaded.Get(key)
+		require.NoError(t, err)
+		assert.False(t, got.Ok, "none must delete the stored row")
 	})
 }
 
@@ -123,8 +153,8 @@ func TestPieceRepository_CascadesFromTorrentDelete(t *testing.T) {
 		TargetDir: "/tmp/downloads",
 	}))
 
-	require.NoError(t, pieces.Set(testPieceKey(t, hash, 0), true))
-	require.NoError(t, pieces.Set(testPieceKey(t, hash, 1), false))
+	require.NoError(t, pieces.Set(testPieceKey(t, hash, 0), generics.Some(true)))
+	require.NoError(t, pieces.Set(testPieceKey(t, hash, 1), generics.Some(false)))
 
 	require.NoError(t, torrents.Delete(ctx, hash))
 
@@ -146,8 +176,8 @@ func TestPieceRepository_Load(t *testing.T) {
 
 	seeder := database.NewPieceRepository(db)
 	hash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	require.NoError(t, seeder.Set(testPieceKey(t, hash, 0), true))
-	require.NoError(t, seeder.Set(testPieceKey(t, hash, 1), false))
+	require.NoError(t, seeder.Set(testPieceKey(t, hash, 0), generics.Some(true)))
+	require.NoError(t, seeder.Set(testPieceKey(t, hash, 1), generics.Some(false)))
 
 	repo := database.NewPieceRepository(db)
 
@@ -175,9 +205,9 @@ func TestPieceRepository_Forget(t *testing.T) {
 	target := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	other := "cccccccccccccccccccccccccccccccccccccccc"
 
-	require.NoError(t, repo.Set(testPieceKey(t, target, 0), true))
-	require.NoError(t, repo.Set(testPieceKey(t, target, 1), false))
-	require.NoError(t, repo.Set(testPieceKey(t, other, 0), true))
+	require.NoError(t, repo.Set(testPieceKey(t, target, 0), generics.Some(true)))
+	require.NoError(t, repo.Set(testPieceKey(t, target, 1), generics.Some(false)))
+	require.NoError(t, repo.Set(testPieceKey(t, other, 0), generics.Some(true)))
 
 	repo.Forget(target)
 

@@ -76,7 +76,7 @@ func (ms *MMapSpan) locateCopy(
 	p []byte,
 	off int64,
 ) (n int) {
-	for i, e := range ms.segmentLocater.LocateIter(segments.Extent{off, int64(len(p))}) {
+	for i, e := range ms.segmentLocater.LocateIter(segments.Extent{Start: off, Length: int64(len(p))}) {
 		mMapBytes := ms.mMaps[i].Bytes()[e.Start:]
 		// log.Printf("got segment %v: %v, copying %v, %v", i, e, len(p), len(mMapBytes))
 		_n := copyBytes(copyArgs(p, mMapBytes))
@@ -91,6 +91,10 @@ func (ms *MMapSpan) WriteAt(p []byte, off int64) (n int, err error) {
 	// log.Printf("writing %v bytes at %v", len(p), off)
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
+	if ms.closed {
+		err = fs.ErrClosed
+		return
+	}
 	n = ms.locateCopy(func(a, b []byte) (_, _ []byte) { return b, a }, p, off)
 	if n != len(p) {
 		err = io.ErrShortWrite

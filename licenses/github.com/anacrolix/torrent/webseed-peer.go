@@ -11,9 +11,10 @@ import (
 	"runtime/pprof"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/RoaringBitmap/roaring"
+	"github.com/RoaringBitmap/roaring/v2"
 	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/missinggo/v2/panicif"
 	"golang.org/x/net/http2"
@@ -26,7 +27,6 @@ import (
 type webseedPeer struct {
 	// First field for stats alignment.
 	peer           Peer
-	logger         *slog.Logger
 	client         webseed.Client
 	activeRequests map[*webseedRequest]struct{}
 	locker         sync.Locker
@@ -51,6 +51,32 @@ func (me *webseedPeer) convict(err error, term time.Duration) {
 	me.penanceComplete = time.Now().Add(term)
 }
 
+// webseedFileUnavailable reports whether an HTTP status code means this webseed
+// does not (and will not) serve the requested file. Pieces for such files should
+// be removed from the webseed's bitmap rather than convicting the whole peer.
+func webseedFileUnavailable(statusCode int) bool {
+	switch statusCode {
+	case 403, // Forbidden
+		404, // Not Found
+		410, // Gone
+		451: // Unavailable For Legal Reasons
+		return true
+	}
+	return false
+}
+
+// removeFilePieces removes pieces for the given file index from this webseed's bitmap.
+// Must be called with the client lock held.
+// TODO: Re-add pieces after an interval in case the file becomes available later.
+func (ws *webseedPeer) removeFilePieces(fi int) {
+	for pi := range ws.peer.t.Files()[fi].PieceIndices() {
+		if ws.client.Pieces.CheckedRemove(uint32(pi)) {
+			ws.peer.t.decPieceAvailability(pieceIndex(pi))
+		}
+	}
+	ws.peer.cl.updateWebseedRequestsWithReason("file unavailable on webseed")
+}
+
 func (*webseedPeer) allConnStatsImplField(stats *AllConnStats) *ConnStats {
 	return &stats.WebSeeds
 }
@@ -70,11 +96,11 @@ func (me *webseedPeer) isLowOnRequests() bool {
 	return false
 }
 
-// Webseed requests are issued globally so per-connection reasons or handling make no sense.
+// Trigger the webseed request scheduler if this webseed's URL is under-utilized.
 func (me *webseedPeer) onNeedUpdateRequests(reason updateRequestReason) {
-	// Too many reasons here: Can't predictably determine when we need to rerun updates.
-	// TODO: Can trigger this when we have Client-level active-requests map.
-	//me.peer.cl.scheduleImmediateWebseedRequestUpdate(reason)
+	if me.peer.cl.webseedHostLowOnRequests(me.hostKey) {
+		me.peer.cl.updateWebseedRequestsWithReason(reason)
+	}
 }
 
 func (me *webseedPeer) expectingChunks() bool {
@@ -129,15 +155,11 @@ func (ws *webseedPeer) onGotInfo(info *metainfo.Info) {
 // Webseeds check the next request is wanted before reading it.
 func (ws *webseedPeer) handleCancel(RequestIndex) {}
 
-func (ws *webseedPeer) requestIndexTorrentOffset(r RequestIndex) int64 {
-	return ws.peer.t.requestIndexBegin(r)
-}
-
 func (ws *webseedPeer) intoSpec(begin, end RequestIndex) webseed.RequestSpec {
 	t := ws.peer.t
 	start := t.requestIndexBegin(begin)
 	endOff := t.requestIndexEnd(end - 1)
-	return webseed.RequestSpec{start, endOff - start}
+	return webseed.RequestSpec{Start: start, Length: endOff - start}
 }
 
 func (ws *webseedPeer) spawnRequest(begin, end RequestIndex, logger *slog.Logger) {
@@ -204,12 +226,9 @@ func (ws *webseedPeer) readChunksErrorLevel(err error, req *webseedRequest) slog
 	if ws.peer.closedCtx.Err() != nil {
 		return slog.LevelDebug
 	}
-	var h2e http2.GoAwayError
-	if errors.As(err, &h2e) {
-		if h2e.ErrCode == http2.ErrCodeEnhanceYourCalm {
-			// It's fine, we'll sleep for a bit. But it's still interesting.
-			return slog.LevelInfo
-		}
+	if isHttp2GoAwayEnhanceYourCalm(err) {
+		// It's fine, we'll sleep for a bit. But it's still interesting.
+		return slog.LevelInfo
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
@@ -218,6 +237,12 @@ func (ws *webseedPeer) readChunksErrorLevel(err error, req *webseedRequest) slog
 	if errors.Is(err, webseed.ErrStatusOkForRangeRequest{}) {
 		// This can happen for uncached results, and we get passed directly to origin. We should be
 		// coming back later and then only warning if it happens for a long time.
+		return slog.LevelDebug
+	}
+	if errors.Is(err, errIdleTimeout) {
+		return slog.LevelDebug
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
 		return slog.LevelDebug
 	}
 	// Error if we aren't also using and/or have peers...?
@@ -245,9 +270,15 @@ func (ws *webseedPeer) sliceProcessor(webseedRequest *webseedRequest) {
 		// This used to occur only on webseed.ErrTooFast but I think it makes sense to slow down any
 		// kind of error. Pausing here will starve the available requester slots which slows things
 		// down. TODO: Use the Retry-After implementation from Erigon.
-		select {
-		case <-ws.peer.closed.Done():
-		case <-time.After(time.Duration(rand.Int63n(int64(10 * time.Second)))):
+		// Only back off for errors the webseed is responsible for. A request we cancelled ourselves
+		// (the usual end of a request once its remaining chunks are no longer wanted) says nothing
+		// about the server, and the wait holds the slice: nobody else may request it while this
+		// request sits here sleeping.
+		if !ourOwnDoing(err, webseedRequest, ws.peer.closedCtx) {
+			select {
+			case <-ws.peer.closed.Done():
+			case <-time.After(time.Duration(rand.Int63n(int64(10 * time.Second)))):
+			}
 		}
 	}
 	ws.slogger().Debug("webseed request ended")
@@ -255,10 +286,8 @@ func (ws *webseedPeer) sliceProcessor(webseedRequest *webseedRequest) {
 	// Delete this entry after waiting above on an error, to prevent more requests.
 	ws.deleteActiveRequest(webseedRequest)
 	cl := ws.peer.cl
-	if err == nil && cl.numWebSeedRequests[ws.hostKey] == webseedHostRequestConcurrency/2 {
-		cl.updateWebseedRequestsWithReason("webseedPeer.runRequest low water")
-	} else if cl.numWebSeedRequests[ws.hostKey] == 0 {
-		cl.updateWebseedRequestsWithReason("webseedPeer.runRequest zero requests")
+	if cl.webseedHostLowOnRequests(ws.hostKey) {
+		cl.updateWebseedRequestsWithReason("webseedPeer.runRequest low on requests")
 	}
 	locker.Unlock()
 }
@@ -317,8 +346,9 @@ func (ws *webseedPeer) wantedChunksInDiscardWindow(wr *webseedRequest) bool {
 
 func (ws *webseedPeer) readChunks(wr *webseedRequest) (err error) {
 	t := ws.peer.t
-	buf := t.getChunkBuffer()
-	defer t.putChunkBuffer(buf)
+	bufPtr := t.chunkPool.Get()
+	defer t.chunkPool.Put(bufPtr)
+	buf := *bufPtr
 	msg := pp.Message{
 		Type: pp.Piece,
 	}
@@ -339,10 +369,25 @@ func (ws *webseedPeer) readChunks(wr *webseedRequest) (err error) {
 		// We need this early for the convict call.
 		ws.peer.locker().Lock()
 		if err != nil {
-			// TODO: Pick out missing files or associate error with file. See also
-			// webseed.ReadRequestPartError.
 			if !wr.cancelled.Load() {
-				ws.convict(err, time.Minute)
+				var rpe webseed.ReadRequestPartError
+				if errors.As(err, &rpe) {
+					var badResp webseed.ErrBadResponse
+					if errors.As(rpe.Err, &badResp) && webseedFileUnavailable(badResp.Response.StatusCode) {
+						ws.slogger().Info(
+							"file not available on webseed, removing pieces",
+							"fileIndex", rpe.FileIndex,
+							"status", badResp.Response.StatusCode,
+						)
+						ws.removeFilePieces(rpe.FileIndex)
+						ws.peer.locker().Unlock()
+						err = nil
+						return
+					}
+				}
+				if err != nil {
+					ws.convict(err, time.Minute)
+				}
 			}
 			ws.peer.locker().Unlock()
 			err = fmt.Errorf("reading chunk: %w", err)
@@ -392,4 +437,21 @@ func (cn *webseedPeer) peerHasAllPieces() (all, known bool) {
 
 func (me *webseedPeer) slogger() *slog.Logger {
 	return me.peer.slogger
+}
+
+// ourOwnDoing reports whether a request failed because we cancelled it, rather than because of
+// anything the webseed did.
+func ourOwnDoing(err error, req *webseedRequest, peerCtx context.Context) bool {
+	return req.cancelled.Load() || peerCtx.Err() != nil || errors.Is(err, context.Canceled)
+}
+
+// Matches by message because with golang.org/x/net >= v0.54 on Go 1.27, http2.GoAwayError is
+// internal to net/http and can't be matched with errors.As.
+func isHttp2GoAwayEnhanceYourCalm(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "server sent GOAWAY") &&
+		strings.Contains(s, "ErrCode="+http2.ErrCodeEnhanceYourCalm.String())
 }

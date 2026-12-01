@@ -1,24 +1,30 @@
 package torrent
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
+	"os"
+	"slices"
 	"sync"
 	"testing"
 
 	g "github.com/anacrolix/generics"
 	"github.com/go-quicktest/qt"
-	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
+	"github.com/anacrolix/torrent/merkle"
 	"github.com/anacrolix/torrent/metainfo"
 	pp "github.com/anacrolix/torrent/peer_protocol"
 	"github.com/anacrolix/torrent/storage"
+	infohash_v2 "github.com/anacrolix/torrent/types/infohash-v2"
 )
 
 // Ensure that no race exists between sending a bitfield, and a subsequent
@@ -52,15 +58,17 @@ func TestSendBitfieldThenHave(t *testing.T) {
 	// This will cause connection.writer to terminate.
 	c.closed.Set()
 	c.locker().Unlock()
-	require.NoError(t, err)
-	require.EqualValues(t, 15, n)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(n, 15))
 	// Here we see that the bitfield doesn't have piece 2 set, as that should
 	// arrive in the following Have message.
-	require.EqualValues(t, "\x00\x00\x00\x02\x05@\x00\x00\x00\x05\x04\x00\x00\x00\x02", string(b))
+	qt.Assert(t, qt.Equals(string(b), "\x00\x00\x00\x02\x05@\x00\x00\x00\x05\x04\x00\x00\x00\x02"))
 }
 
 type torrentStorage struct {
 	allChunksWritten sync.WaitGroup
+	// If set, chunks are also written here, to include the cost of a real write.
+	file *os.File
 }
 
 func (me *torrentStorage) Close() error { return nil }
@@ -85,9 +93,14 @@ func (me *torrentStorage) ReadAt([]byte, int64) (int, error) {
 	return 0, errors.New("not implemented")
 }
 
-func (me *torrentStorage) WriteAt(b []byte, _ int64) (int, error) {
+func (me *torrentStorage) WriteAt(b []byte, off int64) (int, error) {
 	if len(b) != defaultChunkSize {
 		panic(len(b))
+	}
+	if me.file != nil {
+		if _, err := me.file.WriteAt(b, off); err != nil {
+			panic(err)
+		}
 	}
 	me.allChunksWritten.Done()
 	return len(b), nil
@@ -113,14 +126,16 @@ func BenchmarkConnectionMainReadLoop(b *testing.B) {
 		Storage:                  &torrentStorageClient{ts},
 		DisableInitialPieceCheck: true,
 	})
-	require.NoError(b, t.setInfoUnlocked(&metainfo.Info{
+	qt.Assert(b, qt.IsNil(t.setInfoUnlocked(&metainfo.Info{
 		Pieces:      make([]byte, 20),
 		Length:      1 << 20,
 		PieceLength: 1 << 20,
-	}))
+	})))
 	//t.storage = &storage.Torrent{TorrentImpl: storage.TorrentImpl{Piece: ts.Piece, Close: ts.Close}}
 	//t.onSetInfo()
-	t._pendingPieces.Add(0)
+	cl.lock()
+	t.updatePiecePriority(0, "benchmark setup")
+	cl.unlock()
 	r, w := net.Pipe()
 	b.Logf("pipe reader remote addr: %v", r.RemoteAddr())
 	cn := cl.newConnection(r, newConnectionOpts{
@@ -179,8 +194,8 @@ func BenchmarkConnectionMainReadLoop(b *testing.B) {
 			ts.allChunksWritten.Add(int(numRequests))
 			for _, wb := range msgBufs {
 				n, err := w.Write(wb)
-				require.NoError(b, err)
-				require.EqualValues(b, len(wb), n)
+				qt.Assert(b, qt.IsNil(err))
+				qt.Assert(b, qt.Equals(n, len(wb)))
 			}
 			// This is unlocked by a successful write to storage. So this unblocks when that is
 			// done.
@@ -205,6 +220,174 @@ func BenchmarkConnectionMainReadLoop(b *testing.B) {
 	qt.Assert(b, qt.IsTrue(t.smartBanCache.HasBlocks()))
 }
 
+func TestPeerConnRejectsUnsolicitedHashes(t *testing.T) {
+	var knownRoot infohash_v2.T
+	knownRoot[0] = 1
+	cl := &Client{}
+	cl._mu.client = cl
+	cl.slogger = slog.Default()
+	tor := &Torrent{
+		cl:        cl,
+		chunkSize: defaultChunkSize,
+		files: &[]*File{{
+			piecesRoot: g.Some(knownRoot),
+		}},
+	}
+	var msgBuf bytes.Buffer
+	// Feed the message through the read loop so this covers the network-reachable path, not just the
+	// private handler.
+	msg := pp.Message{
+		Type:   pp.Hashes,
+		Length: 1,
+		Hashes: [][32]byte{{}},
+	}
+	qt.Assert(t, qt.IsNil(msg.WriteTo(&msgBuf)))
+	cn := &PeerConn{
+		Peer: Peer{
+			cl:        cl,
+			t:         tor,
+			callbacks: &Callbacks{},
+		},
+		r: bytes.NewReader(msgBuf.Bytes()),
+	}
+
+	cl.lock()
+	err := cn.mainReadLoop()
+	cl.unlock()
+	qt.Assert(t, qt.IsNotNil(err))
+	qt.Assert(t, qt.StringContains(err.Error(), "unsolicited hashes message"))
+}
+
+func TestPeerConnAcceptsSolicitedHashes(t *testing.T) {
+	pieceHashes := [][32]byte{{}, {}}
+	piecesRoot := infohash_v2.T(merkle.Root(pieceHashes))
+	cl := &Client{}
+	tor := &Torrent{
+		cl:        cl,
+		chunkSize: defaultChunkSize,
+		info: &metainfo.Info{
+			PieceLength: 1,
+			// Two zero v1 piece hashes; the per-piece hash is derived from here now.
+			Pieces: make([]byte, 2*metainfo.HashSize),
+		},
+		pieces: make([]pieceState, 2),
+		files: &[]*File{{
+			t:          nil,
+			length:     2,
+			fi:         metainfo.FileInfo{Length: 2, PiecesRoot: g.Some(piecesRoot)},
+			piecesRoot: g.Some(piecesRoot),
+		}},
+	}
+	(*tor.files)[0].t = tor
+	msg := pp.Message{
+		Type:       pp.Hashes,
+		PiecesRoot: piecesRoot,
+		Length:     2,
+		Hashes:     pieceHashes,
+	}
+	cn := &PeerConn{
+		Peer: Peer{
+			cl: cl,
+			t:  tor,
+		},
+		sentHashRequests: map[hashRequest]struct{}{
+			hashRequestFromMessage(msg): {},
+		},
+	}
+
+	qt.Assert(t, qt.IsNil(cn.onReadHashes(&msg)))
+	_, sentHashRequestPresent := cn.sentHashRequests[hashRequestFromMessage(msg)]
+	qt.Assert(t, qt.IsFalse(sentHashRequestPresent))
+	// Matching the requested root should promote the received file layer hashes into piece v2 hashes.
+	qt.Assert(t, qt.DeepEquals(tor.pieces[0].hashV2, &pieceHashes[0]))
+	qt.Assert(t, qt.DeepEquals(tor.pieces[1].hashV2, &pieceHashes[1]))
+}
+
+func TestPeerConnRejectsHashesForMissingRoot(t *testing.T) {
+	var knownRoot infohash_v2.T
+	knownRoot[0] = 1
+	var missingRoot infohash_v2.T
+	missingRoot[0] = 2
+	cl := &Client{}
+	tor := &Torrent{
+		cl:        cl,
+		chunkSize: defaultChunkSize,
+		files: &[]*File{{
+			piecesRoot: g.Some(knownRoot),
+		}},
+	}
+	msg := pp.Message{
+		Type:       pp.Hashes,
+		PiecesRoot: missingRoot,
+		Length:     1,
+		Hashes:     [][32]byte{{}},
+	}
+	cn := &PeerConn{
+		Peer: Peer{
+			cl: cl,
+			t:  tor,
+		},
+		sentHashRequests: map[hashRequest]struct{}{
+			hashRequestFromMessage(msg): {},
+		},
+	}
+
+	err := cn.onReadHashes(&msg)
+	qt.Assert(t, qt.IsNotNil(err))
+	qt.Assert(t, qt.StringContains(err.Error(), "no file for pieces root"))
+}
+
+func TestRequestMissingHashesTrailingSingleHash(t *testing.T) {
+	// A v2 file with fileNumPieces % 512 == 1 leaves a single hash in the last
+	// request block. That used to round up to a request length of 1 and hit
+	// panic(length) in requestMissingHashes.
+	const numPieces = 513
+	const pieceLength = int64(1) << 14
+	var piecesRoot [32]byte
+	piecesRoot[0] = 1
+	cl := &Client{}
+	tor := &Torrent{
+		cl:        cl,
+		chunkSize: defaultChunkSize,
+		info: &metainfo.Info{
+			MetaVersion: 2,
+			Name:        "dummy",
+			PieceLength: pieceLength,
+			FileTree: metainfo.FileTree{
+				Dir: map[string]metainfo.FileTree{
+					"dummy": {File: metainfo.FileTreeFile{
+						Length:     pieceLength * numPieces,
+						PiecesRoot: string(piecesRoot[:]),
+					}},
+				},
+			},
+		},
+		pieces: make([]pieceState, numPieces),
+	}
+	tor.initFiles()
+	c := &PeerConn{
+		Peer: Peer{
+			cl: cl,
+			t:  tor,
+		},
+	}
+	c.legacyPeerImpl = c
+	c.peerImpl = c
+	c.v2 = true
+	c.peerSentHaveAll = true
+	c.initMessageWriter()
+	c.requestMissingHashes()
+	// The trailing block must be requested with the BEP 52 minimum length of 2.
+	trailing := false
+	for hr := range c.sentHashRequests {
+		if hr.index == 512 {
+			qt.Assert(t, qt.Equals(hr.length, pp.Integer(2)))
+			trailing = true
+		}
+	}
+	qt.Assert(t, qt.IsTrue(trailing))
+}
+
 func TestConnPexPeerFlags(t *testing.T) {
 	var (
 		tcpAddr = &net.TCPAddr{IP: net.IPv6loopback, Port: 4848}
@@ -225,7 +408,7 @@ func TestConnPexPeerFlags(t *testing.T) {
 	}
 	for i, tc := range testcases {
 		f := tc.conn.pexPeerFlags()
-		require.EqualValues(t, tc.f, f, i)
+		qt.Assert(t, qt.Equals(f, tc.f), qt.Commentf("%v", i))
 	}
 }
 
@@ -404,4 +587,264 @@ func TestChunkOverflowsPiece(t *testing.T) {
 	check(2, pp.IntegerMax, 3, true)
 	check(2, pp.IntegerMax, pp.IntegerMax, true)
 	check(2, pp.IntegerMax-2, pp.IntegerMax, false)
+}
+
+// TestServePeerRequestTorrentClosedStorageReadFails verifies that servePeerRequest does not panic
+// when a storage read fails after the torrent has been closed. Previously, peerRequestDataReadFailed
+// returned early on a closed torrent without removing the request from unreadPeerRequests,
+// violating the invariant checked by the deferred assertion in servePeerRequest.
+func TestServePeerRequestTorrentClosedStorageReadFails(t *testing.T) {
+	var cl Client
+	cfg := TestingConfig(t)
+	ts := &torrentStorage{}
+	cfg.DefaultStorage = &torrentStorageClient{ts}
+	cl.init(cfg)
+	t.Cleanup(func() { cl.Close() })
+
+	tor, _ := cl.AddTorrentOpt(AddTorrentOpts{
+		InfoHash:                 testingTorrentInfoHash,
+		Storage:                  &torrentStorageClient{ts},
+		DisableInitialPieceCheck: true,
+	})
+	qt.Assert(t, qt.IsNil(tor.setInfoUnlocked(&metainfo.Info{
+		Pieces:      make([]byte, metainfo.HashSize),
+		PieceLength: 1,
+		Length:      1,
+		Name:        "test",
+	})))
+
+	pc := cl.newConnection(nil, newConnectionOpts{network: "test"})
+	pc.setTorrent(tor)
+	pc.t.chunkSize = 1
+
+	req := Request{Index: 0, ChunkSpec: ChunkSpec{Begin: 0, Length: 1}}
+	g.MakeMapIfNil(&pc.unreadPeerRequests)
+	pc.unreadPeerRequests[req] = struct{}{}
+
+	// Simulate the torrent being dropped while the connection is still active.
+	tor.Drop()
+
+	cl.lock()
+	defer cl.unlock()
+	pc.servePeerRequest(req)
+
+	qt.Check(t, qt.IsFalse(g.MapContains(pc.unreadPeerRequests, req)))
+}
+
+func outstandingChunkPoolBuffers() int64 {
+	v := expvar.Get("torrentChunkBuffersOutstanding")
+	if v == nil {
+		return 0
+	}
+	return v.(*expvar.Int).Value()
+}
+
+func TestPeerConnPeerRequestDataLifecycle(t *testing.T) {
+	newConn := func(t *testing.T, storage storage.ClientImpl) (*PeerConn, Request, int64) {
+		var cl Client
+		cfg := TestingConfig(t)
+		cfg.DefaultStorage = storage
+		cl.init(cfg)
+		t.Cleanup(func() { cl.Close() })
+		tor, _ := cl.AddTorrentOpt(AddTorrentOpts{
+			InfoHash:                 testingTorrentInfoHash,
+			Storage:                  storage,
+			DisableInitialPieceCheck: true,
+		})
+		qt.Assert(t, qt.IsNil(tor.setInfoUnlocked(&metainfo.Info{
+			Pieces:      make([]byte, metainfo.HashSize),
+			PieceLength: 1,
+			Length:      1,
+			Name:        "test",
+		})))
+		pc := cl.newConnection(nil, newConnectionOpts{network: "test"})
+		pc.setTorrent(tor)
+		pc.t.chunkSize = 1
+		return pc, Request{Index: 0, ChunkSpec: ChunkSpec{Begin: 0, Length: 1}}, outstandingChunkPoolBuffers()
+	}
+
+	t.Run("close", func(t *testing.T) {
+		pc, r, baseline := newConn(t, &torrentStorageClient{&torrentStorage{}})
+		prd := pc.getPeerRequestData(r.Length.Int())
+		g.MakeMapIfNil(&pc.readyPeerRequests)
+		pc.readyPeerRequests[r] = prd
+		pc.onClose()
+		qt.Check(t, qt.Equals(outstandingChunkPoolBuffers(), baseline))
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		pc, r, baseline := newConn(t, &torrentStorageClient{&torrentStorage{}})
+		prd := pc.getPeerRequestData(r.Length.Int())
+		g.MakeMapIfNil(&pc.unreadPeerRequests)
+		g.MakeMapIfNil(&pc.readyPeerRequests)
+		pc.unreadPeerRequests[r] = struct{}{}
+		pc.readyPeerRequests[r] = prd
+		pc.deletePeerRequest(r)
+		qt.Check(t, qt.Equals(outstandingChunkPoolBuffers(), baseline))
+	})
+
+	t.Run("choke cleanup", func(t *testing.T) {
+		pc, r, baseline := newConn(t, &torrentStorageClient{&torrentStorage{}})
+		prd := pc.getPeerRequestData(r.Length.Int())
+		g.MakeMapIfNil(&pc.readyPeerRequests)
+		pc.readyPeerRequests[r] = prd
+		pc.choking = true
+		pc.deleteAllPeerRequests()
+		qt.Check(t, qt.Equals(outstandingChunkPoolBuffers(), baseline))
+	})
+
+	t.Run("unwanted completed read", func(t *testing.T) {
+		pc, r, baseline := newConn(t, benchmarkUploadStorage{})
+		g.MakeMapIfNil(&pc.unreadPeerRequests)
+		pc.unreadPeerRequests[r] = struct{}{}
+		prd, err := pc.readPeerRequestData(r)
+		qt.Assert(t, qt.IsNil(err))
+		delete(pc.unreadPeerRequests, r)
+		pc.releasePeerRequestData(prd)
+		qt.Check(t, qt.Equals(outstandingChunkPoolBuffers(), baseline))
+	})
+
+	t.Run("read error", func(t *testing.T) {
+		pc, r, baseline := newConn(t, &torrentStorageClient{&torrentStorage{}})
+		_, err := pc.readPeerRequestData(r)
+		qt.Assert(t, qt.IsNotNil(err))
+		qt.Check(t, qt.Equals(outstandingChunkPoolBuffers(), baseline))
+	})
+}
+
+// Storage that serves piece data without touching the filesystem, for upload benchmarking.
+type benchmarkUploadStorage struct{}
+
+func (me benchmarkUploadStorage) OpenTorrent(
+	context.Context, *metainfo.Info, metainfo.Hash,
+) (storage.TorrentImpl, error) {
+	return storage.TorrentImpl{
+		Piece:     func(metainfo.Piece) storage.PieceImpl { return me },
+		NewReader: func() storage.TorrentReader { return me },
+		Close:     func() error { return nil },
+	}, nil
+}
+
+func (benchmarkUploadStorage) ReadAt(b []byte, _ int64) (int, error)  { return len(b), nil }
+func (benchmarkUploadStorage) WriteAt(b []byte, _ int64) (int, error) { return len(b), nil }
+func (benchmarkUploadStorage) Close() error                           { return nil }
+func (benchmarkUploadStorage) MarkComplete() error                    { return nil }
+func (benchmarkUploadStorage) MarkNotComplete() error                 { return nil }
+
+func (benchmarkUploadStorage) Completion() storage.Completion {
+	return storage.Completion{Complete: true, Ok: true}
+}
+
+// Serves peer requests the way the peer request server and the writer do.
+func BenchmarkServePeerRequests(b *testing.B) {
+	var cl Client
+	cfg := TestingConfig(b)
+	cfg.MaxAllocPeerRequestDataPerConn = 1 << 20
+	cl.init(cfg)
+	t, _ := cl.AddTorrentOpt(AddTorrentOpts{
+		InfoHash:                 testingTorrentInfoHash,
+		Storage:                  benchmarkUploadStorage{},
+		DisableInitialPieceCheck: true,
+	})
+	qt.Assert(b, qt.IsNil(t.setInfoUnlocked(&metainfo.Info{
+		Pieces:      make([]byte, 20),
+		Length:      1 << 20,
+		PieceLength: 1 << 20,
+	})))
+	cn := cl.newConnection(nil, newConnectionOpts{network: "test"})
+	cn.setTorrent(t)
+	cn.PeerExtensionBytes.SetBit(pp.ExtensionBitFast, true)
+	cn.choking = false
+	cn.initMessageWriter()
+	// Marshals the message like the real writer, then drops it so the buffer doesn't grow.
+	writeAndDiscard := func(msg pp.Message) bool {
+		mw := &cn.messageWriter
+		qt.Assert(b, qt.IsNil(mw.writeToBuffer(msg)))
+		mw.writeBuffer.Reset()
+		return true
+	}
+	req := Request{ChunkSpec: ChunkSpec{Length: defaultChunkSize}}
+	b.SetBytes(int64(req.Length))
+	b.ReportAllocs()
+	cl.lock()
+	defer cl.unlock()
+	for i := range b.N {
+		req.Begin = pp.Integer(i%64) * defaultChunkSize
+		qt.Assert(b, qt.IsNil(cn.onReadRequest(req, false)))
+		cn.servePeerRequest(req)
+		qt.Assert(b, qt.IsTrue(g.MapContains(cn.readyPeerRequests, req)))
+		cn.sendChunk(req, writeAndDiscard)
+	}
+}
+
+// Returns a conn on a v2 torrent with one file of numPieces pieces whose piece layer is
+// pieceHashes, having sent hash requests for each of reqs.
+func newV2HashesTestConn(pieceHashes [][32]byte, reqs ...pp.Message) *PeerConn {
+	numPieces := len(pieceHashes)
+	piecesRoot := infohash_v2.T(merkle.Root(pieceHashes))
+	cl := &Client{}
+	tor := &Torrent{
+		cl:        cl,
+		chunkSize: defaultChunkSize,
+		info: &metainfo.Info{
+			PieceLength: 1,
+			Pieces:      make([]byte, numPieces*metainfo.HashSize),
+		},
+		pieces: make([]pieceState, numPieces),
+		files: &[]*File{{
+			length:     int64(numPieces),
+			fi:         metainfo.FileInfo{Length: int64(numPieces), PiecesRoot: g.Some(piecesRoot)},
+			piecesRoot: g.Some(piecesRoot),
+		}},
+	}
+	(*tor.files)[0].t = tor
+	cn := &PeerConn{
+		Peer: Peer{
+			cl: cl,
+			t:  tor,
+		},
+		sentHashRequests: map[hashRequest]struct{}{},
+	}
+	for _, r := range reqs {
+		r.PiecesRoot = piecesRoot
+		cn.sentHashRequests[hashRequestFromMessage(r)] = struct{}{}
+	}
+	return cn
+}
+
+// Wrong piece layer hashes can only be detected once all of a file's hashes have arrived, and
+// must then be treated as a protocol error rather than silently re-requested.
+func TestPeerConnRejectsWrongHashes(t *testing.T) {
+	pieceHashes := [][32]byte{{1}, {2}, {3}, {4}}
+	for _, correct := range []bool{false, true} {
+		parts := []pp.Message{
+			{Type: pp.Hashes, Index: 0, Length: 2},
+			{Type: pp.Hashes, Index: 2, Length: 2},
+		}
+		cn := newV2HashesTestConn(pieceHashes, parts...)
+		piecesRoot := (*cn.t.files)[0].piecesRoot.Unwrap()
+		for i := range parts {
+			parts[i].PiecesRoot = piecesRoot
+			parts[i].Hashes = slices.Clone(pieceHashes[parts[i].Index : parts[i].Index+parts[i].Length])
+		}
+		if !correct {
+			parts[1].Hashes[1] = [32]byte{5}
+		}
+		qt.Assert(t, qt.IsNil(cn.onReadHashes(&parts[0])))
+		qt.Check(t, qt.IsNil(cn.t.pieces[0].hashV2), qt.Commentf("set before all hashes arrived"))
+		err := cn.onReadHashes(&parts[1])
+		qt.Check(t, qt.HasLen(cn.receivedHashPieces, 0))
+		if correct {
+			qt.Assert(t, qt.IsNil(err))
+			for i := range pieceHashes {
+				qt.Check(t, qt.DeepEquals(cn.t.pieces[i].hashV2, &pieceHashes[i]))
+			}
+		} else {
+			qt.Assert(t, qt.IsNotNil(err))
+			qt.Check(t, qt.StringContains(err.Error(), "piece hashes for file"))
+			for i := range pieceHashes {
+				qt.Check(t, qt.IsNil(cn.t.pieces[i].hashV2))
+			}
+		}
+	}
 }

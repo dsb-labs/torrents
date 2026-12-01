@@ -6,7 +6,7 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	qt "github.com/go-quicktest/qt"
 )
 
 type random_encode_test struct {
@@ -70,8 +70,34 @@ var random_encode_tests = []random_encode_test{
 	{struct {
 		A *string `bencode:",omitempty"`
 	}{new(string)}, "d1:A0:e"},
+	// omitempty omits zero values only: empty but non-nil slices and maps are still encoded.
+	{struct {
+		A []byte         `bencode:",omitempty"`
+		B []int          `bencode:",omitempty"`
+		C map[string]int `bencode:",omitempty"`
+		D []int          `bencode:",omitempty"`
+		F int            `bencode:",omitempty"`
+		G string         `bencode:",omitempty"`
+		H interface{}    `bencode:",omitempty"`
+	}{A: []byte{}, B: nil, C: map[string]int{}}, "d1:A0:1:Cdee"},
+	// Zero structs with unexported fields are omitted, and non-zero ones aren't, even when only an
+	// unexported field is set.
+	{struct {
+		A omitEmptyUnexported `bencode:",omitempty"`
+	}{}, "de"},
+	{struct {
+		A omitEmptyUnexported `bencode:",omitempty"`
+	}{omitEmptyUnexported{B: 1}}, "d1:Ad1:Bi1eee"},
+	{struct {
+		A omitEmptyUnexported `bencode:",omitempty"`
+	}{omitEmptyUnexported{c: 1}}, "d1:Ad1:Bi0eee"},
 	{bigIntFromString("62208002200000000000"), "i62208002200000000000e"},
 	{*bigIntFromString("62208002200000000000"), "i62208002200000000000e"},
+}
+
+type omitEmptyUnexported struct {
+	B int
+	c int
 }
 
 func bigIntFromString(s string) *big.Int {
@@ -85,7 +111,7 @@ func bigIntFromString(s string) *big.Int {
 func TestRandomEncode(t *testing.T) {
 	for _, test := range random_encode_tests {
 		data, err := Marshal(test.value)
-		assert.NoError(t, err, "%s", test)
-		assert.EqualValues(t, test.expected, string(data))
+		qt.Check(t, qt.IsNil(err), qt.Commentf("%s", test))
+		qt.Check(t, qt.Equals(string(data), test.expected))
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"os"
 
 	"github.com/anacrolix/chansync/events"
-	anacrolixlog "github.com/anacrolix/log"
 	anacrolix "github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
@@ -56,6 +55,12 @@ type (
 	anacrolixClient struct {
 		inner *anacrolix.Client
 	}
+
+	// The debugHandler type is a slog.Handler that passes every record to
+	// the inner handler at debug level.
+	debugHandler struct {
+		inner slog.Handler
+	}
 )
 
 // NewClient returns a Client backed by anacrolix/torrent, writing downloaded
@@ -66,11 +71,9 @@ type (
 // drop-and-re-add pause/resume cycle and across server restarts. The caller
 // owns its lifecycle.
 //
-// Every line anacrolix/torrent emits is funnelled through the supplied
-// logger at debug level, regardless of the level anacrolix originally
-// chose. The application's slog level controls whether any of it
-// surfaces — at the default info level the runtime stays quiet, flip to
-// debug to see it.
+// Every line anacrolix/torrent emits goes to the supplied logger at debug
+// level, regardless of the level anacrolix chose. At the default info level
+// anacrolix stays quiet. Set the level to debug to see its output.
 func NewClient(logger *slog.Logger, dataDir string, completion storage.PieceCompletion) (Client, error) {
 	if dataDir == "" {
 		return nil, errors.New("data directory is required")
@@ -83,20 +86,13 @@ func NewClient(logger *slog.Logger, dataDir string, completion storage.PieceComp
 		return nil, fmt.Errorf("failed to create data directory: %w", err)
 	}
 
-	debugWriter := slog.NewLogLogger(logger.With("component", "anacrolix").Handler(), slog.LevelDebug).Writer()
-	al := anacrolixlog.NewLogger()
-	al.SetHandlers(anacrolixlog.StreamHandler{
-		W:   debugWriter,
-		Fmt: anacrolixlog.LineFormatter,
-	})
-
 	cfg := anacrolix.NewDefaultClientConfig()
 	cfg.DataDir = dataDir
 	cfg.DefaultStorage = storage.NewFileWithCompletion(dataDir, completion)
-	cfg.Logger = al
-	// Anacrolix 1.61.0's webseed scheduler panics with `panicif.False`
-	// from updateWebseedRequests when an in-progress torrent is dropped
-	// while the timer is mid-iteration, taking down the whole process.
+	cfg.Slogger = slog.New(debugHandler{inner: logger.With("component", "anacrolix").Handler()})
+	// Webseeds stay off by choice until we test them with this client.
+	// Upstream fixed the 1.61.0 webseed panic on a dropped torrent in
+	// 1.63.0 (anacrolix/torrent#1112).
 	cfg.DisableWebseeds = true
 
 	inner, err := anacrolix.NewClient(cfg)
@@ -140,4 +136,21 @@ func (a *anacrolixClient) Close() error {
 	}
 
 	return nil
+}
+
+func (h debugHandler) Enabled(ctx context.Context, _ slog.Level) bool {
+	return h.inner.Enabled(ctx, slog.LevelDebug)
+}
+
+func (h debugHandler) Handle(ctx context.Context, record slog.Record) error {
+	record.Level = slog.LevelDebug
+	return h.inner.Handle(ctx, record)
+}
+
+func (h debugHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return debugHandler{inner: h.inner.WithAttrs(attrs)}
+}
+
+func (h debugHandler) WithGroup(name string) slog.Handler {
+	return debugHandler{inner: h.inner.WithGroup(name)}
 }

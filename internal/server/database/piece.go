@@ -7,6 +7,7 @@ import (
 	"maps"
 	"sync"
 
+	"github.com/anacrolix/generics"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
 )
@@ -100,20 +101,35 @@ func (r *PieceRepository) Get(pk metainfo.PieceKey) (storage.Completion, error) 
 	return storage.Completion{Ok: true, Complete: complete}, nil
 }
 
-// Set records the completion state for the given piece. The mutex is held
-// across both the DB write and the cache update so two concurrent Sets to
-// the same key can't leave the cache disagreeing with the row on disk.
-func (r *PieceRepository) Set(pk metainfo.PieceKey, complete bool) error {
-	const q = `INSERT OR REPLACE INTO piece_completion (info_hash, piece_index, complete) VALUES (?, ?, ?)`
-
+// Set records the completion state for the given piece. An empty option
+// means the state is unknown. Set then deletes the stored row and the cache
+// entry, so Get returns a Completion with Ok=false until a later Set stores
+// a value. The mutex is held across both the DB write and the cache update
+// so two concurrent Sets to the same key can't leave the cache disagreeing
+// with the row on disk.
+func (r *PieceRepository) Set(pk metainfo.PieceKey, complete generics.Option[bool]) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, err := r.db.ExecContext(context.Background(), q, pk.InfoHash.HexString(), pk.Index, complete); err != nil {
+	if !complete.Ok {
+		const q = `DELETE FROM piece_completion WHERE info_hash = ? AND piece_index = ?`
+
+		if _, err := r.db.ExecContext(context.Background(), q, pk.InfoHash.HexString(), pk.Index); err != nil {
+			return fmt.Errorf("failed to delete piece completion: %w", err)
+		}
+
+		delete(r.cache, pk)
+
+		return nil
+	}
+
+	const q = `INSERT OR REPLACE INTO piece_completion (info_hash, piece_index, complete) VALUES (?, ?, ?)`
+
+	if _, err := r.db.ExecContext(context.Background(), q, pk.InfoHash.HexString(), pk.Index, complete.Value); err != nil {
 		return fmt.Errorf("failed to upsert piece completion: %w", err)
 	}
 
-	r.cache[pk] = complete
+	r.cache[pk] = complete.Value
 
 	return nil
 }

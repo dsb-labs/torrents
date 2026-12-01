@@ -1,6 +1,7 @@
 package torrent_test
 
 import (
+	"log/slog"
 	"testing"
 
 	"github.com/anacrolix/torrent/storage"
@@ -14,7 +15,9 @@ func TestNewClient(t *testing.T) {
 	t.Parallel()
 
 	t.Run("success", func(t *testing.T) {
-		client, err := torrent.NewClient(newTestLogger(t), t.TempDir(), storage.NewMapPieceCompletion())
+		// The client's DHT goroutines can log after Close returns, and a write to
+		// t.Output() after the test ends is a data race.
+		client, err := torrent.NewClient(slog.New(slog.DiscardHandler), t.TempDir(), storage.NewMapPieceCompletion())
 		require.NoError(t, err)
 
 		require.NoError(t, client.Close())

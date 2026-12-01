@@ -3,13 +3,13 @@ package torrent
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	netHttp "net/http"
 	"net/url"
 	"sync"
 
 	"github.com/anacrolix/log"
-	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/anacrolix/torrent/tracker"
@@ -18,8 +18,9 @@ import (
 )
 
 type websocketTrackerStatus struct {
-	url url.URL
-	tc  *webtorrent.TrackerClient
+	url     url.URL
+	tc      *webtorrent.TrackerClient
+	release func()
 }
 
 func (me websocketTrackerStatus) statusLine() string {
@@ -31,6 +32,9 @@ func (me websocketTrackerStatus) URL() *url.URL {
 }
 
 func (me websocketTrackerStatus) Stop() {
+	if me.release != nil {
+		me.release()
+	}
 }
 
 type refCountedWebtorrentTrackerClient struct {
@@ -41,6 +45,7 @@ type refCountedWebtorrentTrackerClient struct {
 type websocketTrackers struct {
 	PeerId                     [20]byte
 	Logger                     log.Logger
+	Slogger                    *slog.Logger
 	GetAnnounceRequest         func(event tracker.AnnounceEvent, infoHash [20]byte) (tracker.AnnounceRequest, error)
 	OnConn                     func(webtorrent.DataChannelConn, webtorrent.DataChannelContext)
 	mu                         sync.Mutex
@@ -52,28 +57,35 @@ type websocketTrackers struct {
 	callbacks                  *Callbacks
 }
 
+func (me *websocketTrackers) slogger() *slog.Logger {
+	if me.Slogger != nil {
+		return me.Slogger
+	}
+	if !me.Logger.IsZero() {
+		return me.Logger.Slogger()
+	}
+	return slog.Default()
+}
+
 func (me *websocketTrackers) Get(url string, infoHash [20]byte) (*webtorrent.TrackerClient, func()) {
 	me.mu.Lock()
 	defer me.mu.Unlock()
 	value, ok := me.clients[url]
 	if !ok {
-		dialer := &websocket.Dialer{
-			Proxy:            me.Proxy,
-			NetDialContext:   me.DialContext,
-			HandshakeTimeout: websocket.DefaultDialer.HandshakeTimeout,
+		httpClient := &netHttp.Client{
+			Transport: &netHttp.Transport{
+				Proxy:       me.Proxy,
+				DialContext: me.DialContext,
+			},
 		}
 		value = &refCountedWebtorrentTrackerClient{
 			TrackerClient: webtorrent.TrackerClient{
-				Dialer:             dialer,
-				Url:                url,
-				GetAnnounceRequest: me.GetAnnounceRequest,
-				PeerId:             me.PeerId,
-				OnConn:             me.OnConn,
-				Logger: me.Logger.WithText(
-					func(m log.Msg) string {
-						return fmt.Sprintf("tracker client for %q: %v", url, m)
-					},
-				),
+				HTTPClient:                 httpClient,
+				Url:                        url,
+				GetAnnounceRequest:         me.GetAnnounceRequest,
+				PeerId:                     me.PeerId,
+				OnConn:                     me.OnConn,
+				Slogger:                    me.slogger().With("trackerClientUrl", url),
 				WebsocketTrackerHttpHeader: me.WebsocketTrackerHttpHeader,
 				ICEServers:                 me.ICEServers,
 				OnConnected: func(err error) {
@@ -117,7 +129,7 @@ func (me *websocketTrackers) Get(url string, infoHash [20]byte) (*webtorrent.Tra
 		}
 		value.TrackerClient.Start(func(err error) {
 			if err != nil {
-				me.Logger.Printf("error running tracker client for %q: %v", url, err)
+				me.slogger().Error("error running tracker client", "url", url, "err", err)
 			}
 		})
 		if me.clients == nil {

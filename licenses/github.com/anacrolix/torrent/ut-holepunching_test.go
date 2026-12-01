@@ -16,8 +16,6 @@ import (
 	"github.com/anacrolix/log"
 	"github.com/anacrolix/missinggo/v2/iter"
 	qt "github.com/go-quicktest/qt"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
 	"github.com/anacrolix/torrent/internal/testutil"
@@ -44,12 +42,12 @@ func TestHolepunchConnect(t *testing.T) {
 	cfg.DialRateLimiter = rate.NewLimiter(0, 1)
 	cfg.Logger = cfg.Logger.WithContextText("seeder")
 	seeder, err := NewClient(cfg)
-	require.NoError(t, err)
+	qt.Assert(t, qt.IsNil(err))
 	defer seeder.Close()
 	defer testutil.ExportStatusWriter(seeder, "s", t)()
 	seederTorrent, ok, err := seeder.AddTorrentSpec(TorrentSpecFromMetaInfo(mi))
-	require.NoError(t, err)
-	assert.True(t, ok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsTrue(ok))
 	seederTorrent.VerifyData()
 
 	cfg = TestingConfig(t)
@@ -62,7 +60,7 @@ func TestHolepunchConnect(t *testing.T) {
 	//cfg.DisablePEX = true
 	cfg.Debug = true
 	leecher, err := NewClient(cfg)
-	require.NoError(t, err)
+	qt.Assert(t, qt.IsNil(err))
 	defer leecher.Close()
 	defer testutil.ExportStatusWriter(leecher, "l", t)()
 
@@ -75,7 +73,7 @@ func TestHolepunchConnect(t *testing.T) {
 	cfg.Logger = cfg.Logger.WithContextText("leecher-leecher")
 	//cfg.DisableUTP = true
 	leecherLeecher, _ := NewClient(cfg)
-	require.NoError(t, err)
+	qt.Assert(t, qt.IsNil(err))
 	defer leecherLeecher.Close()
 	defer testutil.ExportStatusWriter(leecherLeecher, "ll", t)()
 	leecherGreeting, ok, err := leecher.AddTorrentSpec(func() (ret *TorrentSpec) {
@@ -84,15 +82,15 @@ func TestHolepunchConnect(t *testing.T) {
 		return
 	}())
 	_ = leecherGreeting
-	require.NoError(t, err)
-	assert.True(t, ok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsTrue(ok))
 	llg, ok, err := leecherLeecher.AddTorrentSpec(func() (ret *TorrentSpec) {
 		ret = TorrentSpecFromMetaInfo(mi)
 		ret.ChunkSize = 3
 		return
 	}())
-	require.NoError(t, err)
-	assert.True(t, ok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsTrue(ok))
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -121,6 +119,9 @@ func TestHolepunchConnect(t *testing.T) {
 	}, true)
 	llg.cl.unlock()
 	wg.Wait()
+	// The reader can finish using data from the leecher before the leecher-leecher has accepted
+	// the seeder's holepunched connection and updated its stats, so wait for that.
+	waitForHolepunchedConn(t, leecherLeecher)
 
 	qt.Check(t, qt.Not(qt.HasLen(seeder.dialedSuccessfullyAfterHolepunchConnect, 0)))
 	qt.Check(t, qt.Not(qt.HasLen(leecherLeecher.probablyOnlyConnectedDueToHolepunch, 0)))
@@ -129,6 +130,19 @@ func TestHolepunchConnect(t *testing.T) {
 	qt.Check(t, qt.Not(qt.Equals(llClientStats.NumPeersUndialableWithoutHolepunch, 0)))
 	qt.Check(t, qt.Not(qt.Equals(llClientStats.NumPeersUndialableWithoutHolepunchDialedAfterHolepunchConnect, 0)))
 	qt.Check(t, qt.Not(qt.Equals(llClientStats.NumPeersProbablyOnlyConnectedDueToHolepunch, 0)))
+}
+
+func waitForHolepunchedConn(t *testing.T, cl *Client) {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cl.rLock()
+		n := len(cl.probablyOnlyConnectedDueToHolepunch)
+		cl.rUnlock()
+		if n != 0 || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func waitForConns(t *Torrent) {
@@ -344,7 +358,6 @@ func TestUtpSimultaneousOpen(t *testing.T) {
 		if errors.Is(err, errMsgNotReceived) {
 			return
 		}
-		skipGoUtpDialIssue(t, err)
 		t.Log(err)
 		time.Sleep(time.Second)
 	}
@@ -354,12 +367,6 @@ func TestUtpSimultaneousOpen(t *testing.T) {
 func writeAndReadMsg(r, w net.Conn) error {
 	go writeMsg(w)
 	return readMsg(r)
-}
-
-func skipGoUtpDialIssue(t *testing.T, err error) {
-	if err.Error() == "timed out waiting for ack" {
-		t.Skip("anacrolix go utp implementation has issues. Use anacrolix/go-libutp by enabling CGO.")
-	}
 }
 
 // Show that dialling one socket and accepting from the other results in them having ends of the
@@ -394,7 +401,6 @@ func TestUtpDirectDialMsg(t *testing.T) {
 		if err == nil {
 			return
 		}
-		skipGoUtpDialIssue(t, err)
 		t.Log(err)
 		time.Sleep(time.Second)
 	}

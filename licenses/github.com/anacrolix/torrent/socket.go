@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
-	"os"
 	"strconv"
 	"syscall"
 
 	g "github.com/anacrolix/generics"
-	"github.com/anacrolix/log"
+	utp "github.com/anacrolix/go-utp"
 	"github.com/anacrolix/missinggo/v2"
 )
 
@@ -28,7 +28,7 @@ type socket interface {
 	Close() error
 }
 
-func listen(n network, addr string, f firewallCallback, logger log.Logger) (socket, error) {
+func listen(n network, addr string, f firewallCallback, logger *slog.Logger) (socket, error) {
 	switch {
 	case n.Tcp:
 		return listenTcp(n.String(), addr)
@@ -83,7 +83,7 @@ func listenTcp(network, address string) (s socket, err error) {
 				err = setSockNoLinger(fd)
 				if err != nil {
 					// Failing to disable linger is undesirable, but not fatal.
-					log.Levelf(log.Debug, "error setting linger socket option on tcp socket: %v", err)
+					slog.Debug("error setting linger socket option on tcp socket", "err", err)
 					err = nil
 				}
 				// This is no longer required I think, see
@@ -121,12 +121,17 @@ type tcpSocket struct {
 	NetworkDialer
 }
 
-func listenAll(
+type listenFunc func(n network, addr string, f firewallCallback, logger *slog.Logger) (socket, error)
+
+const listenAllRetryLimit = 150
+
+func listenAllWithListenFunc(
 	networks []network,
 	getHost func(string) string,
 	port int,
 	f firewallCallback,
-	logger log.Logger,
+	logger *slog.Logger,
+	lf listenFunc,
 ) ([]socket, error) {
 	if len(networks) == 0 {
 		return nil, nil
@@ -135,10 +140,15 @@ func listenAll(
 	for _, n := range networks {
 		nahs = append(nahs, networkAndHost{n, getHost(n.String())})
 	}
+	retries := 0
 	for {
-		ss, retry, err := listenAllRetry(nahs, port, f, logger)
+		ss, retry, err := listenAllRetry(nahs, port, f, logger, lf)
 		if !retry {
 			return ss, err
+		}
+		retries++
+		if retries >= listenAllRetryLimit {
+			return nil, err
 		}
 	}
 }
@@ -148,25 +158,23 @@ type networkAndHost struct {
 	Host    string
 }
 
+// Reports whether a listen failed because the host can't use that network at all, so it should be
+// skipped rather than treated as fatal. The errnos are per platform, see unsupportedNetworkErrnos.
 func isUnsupportedNetworkError(err error) bool {
-	var sysErr *os.SyscallError
-	//spewCfg := spew.NewDefaultConfig()
-	//spewCfg.ContinueOnMethod = true
-	//spewCfg.Dump(err)
-	if !errors.As(err, &sysErr) {
-		return false
+	for _, errno := range unsupportedNetworkErrnos {
+		if errors.Is(err, errno) {
+			return true
+		}
 	}
-	//spewCfg.Dump(sysErr)
-	//spewCfg.Dump(sysErr.Err.Error())
-	// This might only be Linux specific.
-	return sysErr.Syscall == "bind" && sysErr.Err.Error() == "cannot assign requested address"
+	return false
 }
 
 func listenAllRetry(
 	nahs []networkAndHost,
 	port int,
 	f firewallCallback,
-	logger log.Logger,
+	logger *slog.Logger,
+	lf listenFunc,
 ) (ss []socket, retry bool, err error) {
 	// Close all sockets on error or retry.
 	defer func() {
@@ -181,7 +189,7 @@ func listenAllRetry(
 	portStr := strconv.FormatInt(int64(port), 10)
 	for _, nah := range nahs {
 		var s socket
-		s, err = listen(nah.Network, net.JoinHostPort(nah.Host, portStr), f, logger)
+		s, err = lf(nah.Network, net.JoinHostPort(nah.Host, portStr), f, logger)
 		if err != nil {
 			if isUnsupportedNetworkError(err) {
 				err = nil
@@ -193,7 +201,7 @@ func listenAllRetry(
 			} else {
 				err = fmt.Errorf("subsequent listen: %w", err)
 			}
-			retry = missinggo.IsAddrInUse(err) && port == 0
+			retry = port == 0 && len(ss) > 0
 			return
 		}
 		ss = append(ss, s)
@@ -202,11 +210,19 @@ func listenAllRetry(
 	return
 }
 
-// This isn't aliased from go-libutp since that assumes CGO.
-type firewallCallback func(net.Addr) bool
+type firewallCallback = utp.FirewallCallback
 
-func listenUtp(network, addr string, fc firewallCallback, logger log.Logger) (socket, error) {
-	us, err := NewUtpSocket(network, addr, fc, logger)
+func listenUtp(network, addr string, fc firewallCallback, logger *slog.Logger) (socket, error) {
+	us, err := NewUtpSocketSlogger(network, addr, fc, logger)
+	return utpSocketSocket{us, network}, err
+}
+
+func listenUtpFromPacketConn(network, addr string, fc firewallCallback, logger *slog.Logger, lp func(network, addr string) (net.PacketConn, error)) (socket, error) {
+	pc, err := lp(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	us, err := NewUtpSocketFromPacketConn(pc, fc, logger)
 	return utpSocketSocket{us, network}, err
 }
 

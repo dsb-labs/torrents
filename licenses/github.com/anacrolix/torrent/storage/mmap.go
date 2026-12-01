@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/missinggo/v2"
 	"github.com/edsrzf/mmap-go"
 
@@ -98,7 +99,7 @@ func (sp mmapStoragePiece) Completion() Completion {
 }
 
 func (sp mmapStoragePiece) MarkComplete() error {
-	err := sp.t.pc.Set(sp.pieceKey(), true)
+	err := sp.t.pc.Set(sp.pieceKey(), g.Some(true))
 	if err == nil {
 		err = sp.Flush()
 	}
@@ -106,7 +107,7 @@ func (sp mmapStoragePiece) MarkComplete() error {
 }
 
 func (sp mmapStoragePiece) MarkNotComplete() error {
-	return sp.t.pc.Set(sp.pieceKey(), false)
+	return sp.t.pc.Set(sp.pieceKey(), g.Some(false))
 }
 
 func mMapTorrent(md *metainfo.Info, location string) (mms *mmapSpan.MMapSpan, err error) {
@@ -118,15 +119,23 @@ func mMapTorrent(md *metainfo.Info, location string) (mms *mmapSpan.MMapSpan, er
 			}
 		}
 	}()
-	for _, miFile := range md.UpvertedFiles() {
+	miFiles := md.UpvertedFiles()
+	fileNames := make([]string, len(miFiles))
+	for i, miFile := range miFiles {
 		var safeName string
 		safeName, err = ToSafeFilePath(append([]string{md.BestName()}, miFile.BestPath()...)...)
 		if err != nil {
 			return
 		}
-		fileName := filepath.Join(location, safeName)
+		fileNames[i] = filepath.Join(location, safeName)
+	}
+	err = checkTorrentFilePaths(location, fileNames, miFiles, false)
+	if err != nil {
+		return
+	}
+	for i, miFile := range miFiles {
 		var mm FileMapping
-		mm, err = mmapFile(fileName, miFile.Length)
+		mm, err = mmapFile(fileNames[i], miFile.Length)
 		if err != nil {
 			err = fmt.Errorf("file %q: %w", miFile.DisplayPath(md), err)
 			return

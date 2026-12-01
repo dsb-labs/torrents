@@ -1,20 +1,16 @@
+//go:build !torrent_tidwall_btree
+
 package indexed
 
 import (
 	"iter"
 
 	"github.com/anacrolix/btree"
-	"github.com/anacrolix/missinggo/v2/panicif"
+	g "github.com/anacrolix/generics"
 )
 
-type btreeIterator[R any] struct {
-	btree.MapIterator[R, struct{}]
-	version int
-}
-
 type ajwernerBtreeSet[R any] struct {
-	inner   btree.Set[R]
-	version int
+	inner btree.Set[R]
 }
 
 func (me *ajwernerBtreeSet[R]) Delete(r R) (actual R, removed bool) {
@@ -35,19 +31,8 @@ func (me *ajwernerBtreeSet[R]) Len() int {
 	return me.inner.Len()
 }
 
-func (me *ajwernerBtreeSet[R]) getBtreeIterator() btreeIterator[R] {
-	return btreeIterator[R]{
-		MapIterator: me.inner.Iterator(),
-		version:     me.version,
-	}
-}
-
-func (me *ajwernerBtreeSet[R]) assertIteratorVersion(it btreeIterator[R]) {
-	panicif.NotEq(me.version, it.version)
-}
-
 func (me *ajwernerBtreeSet[R]) Iter(yield func(R) bool) {
-	it := me.getBtreeIterator()
+	it := me.inner.Iterator()
 	for it.First(); it.Valid(); it.Next() {
 		if !yield(it.Cur()) {
 			return
@@ -57,17 +42,25 @@ func (me *ajwernerBtreeSet[R]) Iter(yield func(R) bool) {
 
 func (me *ajwernerBtreeSet[R]) IterFrom(start R) iter.Seq[R] {
 	return func(yield func(R) bool) {
-		it := me.getBtreeIterator()
+		it := me.inner.Iterator()
 		it.SeekGE(start)
 		for ; it.Valid(); it.Next() {
 			if !yield(it.Cur()) {
 				return
 			}
-			me.assertIteratorVersion(it)
 		}
 	}
 }
 
-func makeAjwernerSet[R any](cmp func(R, R) int) *ajwernerBtreeSet[R] {
+func (me *ajwernerBtreeSet[R]) GetGte(start R) (_ g.Option[R]) {
+	it := me.inner.Iterator()
+	it.SeekGE(start)
+	if !it.Valid() {
+		return
+	}
+	return g.Some(it.Cur())
+}
+
+func makeBtreeSet[R any](cmp func(R, R) int) btreeSet[R] {
 	return &ajwernerBtreeSet[R]{inner: btree.MakeSet(cmp)}
 }

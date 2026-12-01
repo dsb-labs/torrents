@@ -5,6 +5,7 @@ package webtorrent
 
 import (
 	"testing"
+	"time"
 
 	"github.com/anacrolix/log"
 	qt "github.com/go-quicktest/qt"
@@ -13,7 +14,8 @@ import (
 
 func TestClosingPeerConnectionDoesNotCloseUnopenedDataChannel(t *testing.T) {
 	var tc TrackerClient
-	pc, dc, _, err := tc.newOffer(log.Default, "", [20]byte{})
+	tc.Logger = log.Default
+	pc, dc, _, err := tc.newOffer(tc.slogger(), "", [20]byte{})
 	qt.Assert(t, qt.IsNil(err))
 	defer pc.Close()
 	defer dc.Close()
@@ -34,4 +36,28 @@ func TestClosingPeerConnectionDoesNotCloseUnopenedDataChannel(t *testing.T) {
 	pc.Close()
 	qt.Check(t, qt.Equals(dc.ReadyState(), webrtc.DataChannelStateClosed))
 	<-peerConnClosed
+}
+
+func TestClosedPeerConnectionRemovedFromStats(t *testing.T) {
+	var tc TrackerClient
+	pc, err := newPeerConnection(tc.slogger(), nil)
+	qt.Assert(t, qt.IsNil(err))
+	tc.storePeerConnection("offer", pc)
+	qt.Assert(t, qt.HasLen(tc.rtcPeerConns, 1))
+	qt.Assert(t, qt.IsNil(pc.Close()))
+
+	deadline := time.After(3 * time.Second)
+	for {
+		tc.mu.Lock()
+		count := len(tc.rtcPeerConns)
+		tc.mu.Unlock()
+		if count == 0 {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("closed peer connection retained")
+		case <-time.After(time.Millisecond):
+		}
+	}
 }

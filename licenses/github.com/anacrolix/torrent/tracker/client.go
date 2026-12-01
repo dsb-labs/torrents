@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"net/url"
 
@@ -23,9 +24,25 @@ type AnnounceOpt = trHttp.AnnounceOpt
 type NewClientOpts struct {
 	Http trHttp.NewClientOpts
 	// Overrides the network in the scheme. Probably a legacy thing.
-	UdpNetwork   string
+	UdpNetwork string
+	// Deprecated: Use Slogger.
 	Logger       log.Logger
+	Slogger      *slog.Logger
 	ListenPacket func(network, addr string) (net.PacketConn, error)
+	// If non-nil, UDP trackers send and receive through this shared socket instead of opening one
+	// each, and UdpNetwork and ListenPacket are ignored for them. Closing the Client doesn't close
+	// the socket.
+	UdpSocket *udp.Socket
+}
+
+func (opts NewClientOpts) slogger() *slog.Logger {
+	if opts.Slogger != nil {
+		return opts.Slogger
+	}
+	if !opts.Logger.IsZero() {
+		return opts.Logger.Slogger()
+	}
+	return slog.Default()
 }
 
 func NewClient(urlStr string, opts NewClientOpts) (Client, error) {
@@ -44,8 +61,9 @@ func NewClient(urlStr string, opts NewClientOpts) (Client, error) {
 		cc, err := udp.NewConnClient(udp.NewConnClientOpts{
 			Network:      network,
 			Host:         _url.Host,
-			Logger:       opts.Logger.Slogger(),
+			Logger:       opts.slogger(),
 			ListenPacket: opts.ListenPacket,
+			Socket:       opts.UdpSocket,
 		})
 		if err != nil {
 			return nil, err

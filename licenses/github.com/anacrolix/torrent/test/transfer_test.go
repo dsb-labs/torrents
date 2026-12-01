@@ -1,6 +1,7 @@
 package test
 
 import (
+	"context"
 	"io"
 	"os"
 	"sync"
@@ -11,8 +12,6 @@ import (
 	"github.com/anacrolix/log"
 	"github.com/anacrolix/missinggo/v2/filecache"
 	qt "github.com/go-quicktest/qt"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
 	"github.com/anacrolix/torrent"
@@ -75,7 +74,7 @@ func TestClientTransferRateLimitedUpload(t *testing.T) {
 		// with is 2. Time taken is (13-burst)/rate.
 		SeederUploadRateLimiter: rate.NewLimiter(11, 2),
 	})
-	require.True(t, time.Since(started) > time.Second)
+	qt.Assert(t, qt.IsTrue(time.Since(started) > time.Second))
 }
 
 func TestClientTransferRateLimitedDownload(t *testing.T) {
@@ -146,13 +145,13 @@ func testSeedAfterDownloading(t *testing.T, disableUtp bool) {
 	cfg.DataDir = greetingTempDir
 	cfg.DisableUTP = disableUtp
 	seeder, err := torrent.NewClient(cfg)
-	require.NoError(t, err)
+	qt.Assert(t, qt.IsNil(err))
 	defer seeder.Close()
 	defer testutil.ExportStatusWriter(seeder, "s", t)()
 	seederTorrent, ok, err := seeder.AddTorrentSpec(torrent.TorrentSpecFromMetaInfo(mi))
-	require.NoError(t, err)
-	assert.True(t, ok)
-	seederTorrent.VerifyData()
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsTrue(ok))
+	seederTorrent.VerifyDataContext(context.TODO())
 
 	cfg = torrent.TestingConfig(t)
 	cfg.Seed = true
@@ -164,9 +163,9 @@ func testSeedAfterDownloading(t *testing.T, disableUtp bool) {
 	// to the chunk size it expects.
 	cfg.DisablePEX = true
 	//cfg.Debug = true
-	cfg.Logger = log.Default.WithContextText("leecher")
+	cfg.Logger = log.Default.WithContextText("leecher") //nolint:staticcheck
 	leecher, err := torrent.NewClient(cfg)
-	require.NoError(t, err)
+	qt.Assert(t, qt.IsNil(err))
 	defer leecher.Close()
 	defer testutil.ExportStatusWriter(leecher, "l", t)()
 
@@ -175,10 +174,10 @@ func testSeedAfterDownloading(t *testing.T, disableUtp bool) {
 	cfg.Seed = false
 	cfg.DataDir = t.TempDir()
 	cfg.MaxAllocPeerRequestDataPerConn = 4
-	cfg.Logger = log.Default.WithContextText("leecher-leecher")
+	cfg.Logger = log.Default.WithContextText("leecher-leecher") //nolint:staticcheck
 	cfg.Debug = true
 	leecherLeecher, _ := torrent.NewClient(cfg)
-	require.NoError(t, err)
+	qt.Assert(t, qt.IsNil(err))
 	defer leecherLeecher.Close()
 	defer testutil.ExportStatusWriter(leecherLeecher, "ll", t)()
 	leecherGreeting, ok, err := leecher.AddTorrentSpec(func() (ret *torrent.TorrentSpec) {
@@ -186,15 +185,15 @@ func testSeedAfterDownloading(t *testing.T, disableUtp bool) {
 		ret.ChunkSize = 2
 		return
 	}())
-	require.NoError(t, err)
-	assert.True(t, ok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsTrue(ok))
 	llg, ok, err := leecherLeecher.AddTorrentSpec(func() (ret *torrent.TorrentSpec) {
 		ret = torrent.TorrentSpecFromMetaInfo(mi)
 		ret.ChunkSize = 3
 		return
 	}())
-	require.NoError(t, err)
-	assert.True(t, ok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsTrue(ok))
 	// Simultaneously DownloadAll in Leecher, and read the contents
 	// consecutively in LeecherLeecher. This non-deterministically triggered a
 	// case where the leecher wouldn't unchoke the LeecherLeecher.
@@ -202,7 +201,13 @@ func testSeedAfterDownloading(t *testing.T, disableUtp bool) {
 	{
 		// Prioritize a region, and ensure it's been hashed, so we want connections.
 		r := llg.NewReader()
-		llg.VerifyData()
+		llg.VerifyDataContext(context.TODO())
+		// After VerifyDataContext, _pendingPieces is empty: pieces are hashed and
+		// effectivePriority()==None (reader goroutine hasn't called Read yet), so they're
+		// removed from _pendingPieces. Without DownloadAll here, needData()=false and
+		// wantIncomingConns()=false when the leecher connects, causing rejection. The
+		// leecher doesn't retry (peer was popped from the queue), causing a deadlock.
+		llg.DownloadAll()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

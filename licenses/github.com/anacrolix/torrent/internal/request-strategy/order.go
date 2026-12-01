@@ -64,9 +64,14 @@ func GetRequestablePieces(
 		maxUnverifiedBytes         = input.MaxUnverifiedBytes()
 	)
 	for item := range pro.tree.Scan {
+		// The order is by priority first, so no piece from here on is wanted. Scanning them
+		// anyway checks every incomplete piece, under the client lock, on every request update
+		// of every peer.
+		if item.State.Priority == types.PiecePriorityNone {
+			break
+		}
 		ih := item.Key.InfoHash.Value()
 		t := input.Torrent(ih)
-		piece := t.Piece(item.Key.Index)
 		pieceLength := t.PieceLength()
 		// Storage limits will always apply against requestable pieces, since we need to keep the
 		// highest priority pieces, even if they're complete or in an undesirable state.
@@ -76,13 +81,13 @@ func GetRequestablePieces(
 			}
 			*storageLeft -= pieceLength
 		}
-		if piece.Request() {
+		if t.PieceRequest(item.Key.Index) {
 			if !requestPiece(ih, item.Key.Index, item.State) {
 				// No blocks are being considered from this piece, so it won't result in unverified
 				// bytes.
 				return false
 			}
-		} else if !piece.CountUnverified() {
+		} else if !t.PieceCountUnverified(item.Key.Index) {
 			// The piece is pristine, and we're not considering it for requests.
 			continue
 		}

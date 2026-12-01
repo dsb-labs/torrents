@@ -3,7 +3,7 @@ package tracker
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,14 +44,28 @@ type Announce struct {
 	DialContext         func(ctx context.Context, network, addr string) (net.Conn, error)
 	ListenPacket        func(network, addr string) (net.PacketConn, error)
 	ServerName          string
-	UserAgent           string
-	UdpNetwork          string
+	// Don't verify HTTPS tracker certificates.
+	InsecureSkipVerify bool
+	UserAgent          string
+	UdpNetwork         string
 	// If the port is zero, it's assumed to be the same as the Request.Port.
 	ClientIp4 krpc.NodeAddr
 	// If the port is zero, it's assumed to be the same as the Request.Port.
 	ClientIp6 krpc.NodeAddr
 	Context   context.Context
-	Logger    log.Logger
+	// Deprecated: Use Slogger.
+	Logger  log.Logger
+	Slogger *slog.Logger
+}
+
+func (me Announce) slogger() *slog.Logger {
+	if me.Slogger != nil {
+		return me.Slogger
+	}
+	if !me.Logger.IsZero() {
+		return me.Logger.Slogger()
+	}
+	return slog.Default()
 }
 
 // The code *is* the documentation.
@@ -60,12 +74,13 @@ const DefaultTrackerAnnounceTimeout = 15 * time.Second
 func (me Announce) Do() (res AnnounceResponse, err error) {
 	cl, err := NewClient(me.TrackerUrl, NewClientOpts{
 		Http: trHttp.NewClientOpts{
-			Proxy:       me.HttpProxy,
-			DialContext: me.DialContext,
-			ServerName:  me.ServerName,
+			Proxy:              me.HttpProxy,
+			DialContext:        me.DialContext,
+			ServerName:         me.ServerName,
+			InsecureSkipVerify: me.InsecureSkipVerify,
 		},
 		UdpNetwork:   me.UdpNetwork,
-		Logger:       me.Logger.WithContextValue(fmt.Sprintf("tracker client for %q", me.TrackerUrl)),
+		Slogger:      me.slogger().With("trackerUrl", me.TrackerUrl),
 		ListenPacket: me.ListenPacket,
 	})
 	if err != nil {

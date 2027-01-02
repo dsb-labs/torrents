@@ -2,6 +2,278 @@
 
 All notable changes to [anacrolix/torrent](https://github.com/anacrolix/torrent) are documented in this file.
 
+## [v1.66.2] - 2026-12-16
+
+Fixes a data race when a torrent source fails. No API changes.
+
+Changes:
+
+- sources: errors from a torrent source (`Torrent.AddSources`) are now logged without reading the
+  torrent's logger off the client lock, which raced with adding web seeds and was reported by the
+  race detector in Erigon (erigontech/erigon#27921) (#1344, `4a570826`). Thanks to @awskii
+
+## [v1.66.1] - 2026-12-12
+
+Lowers the minimum Go version from 1.27.4 to 1.26.12, fixes a regression from v1.66.0 where
+verifying a complete file that is longer than the torrent could move it out of the way when part
+files are enabled, and cuts allocations from short-lived peer connections. No API changes.
+
+**Go version:**
+
+- The module now requires Go 1.26.12 instead of 1.27.4, so projects still on Go 1.26 can use this
+  release. Go 1.27 was only needed for generic methods in dependencies, which are now avoided.
+  Go 1.26.12 has every standard library security fix that 1.27.4 has, plus fixes for
+  GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052, which govulncheck
+  reports as reachable from torrent; builds on Go 1.27 should use 1.27.5 or later for the same
+  fixes (#1339, `82019211`).
+
+**Behaviour changes:**
+
+- storage: when the piece holding the end of a file passes its hash but the file on disk is longer
+  than the torrent, file storage now trims the extra bytes and completes the piece. In v1.66.0
+  (#1330) the piece was marked incomplete instead, and with part files that renamed the complete
+  file to `<name>.part`, leaving it missing until a peer sent the piece again. If trimming fails,
+  the piece is still marked incomplete (#1335, `0766f4e6`). Thanks to @AskAlexSharov
+
+Changes:
+
+- Peer connections now reuse their 128 KiB read buffer from a pool instead of allocating one per
+  connection. Seeders see many peers that handshake and drop soon after; on an Erigon node this
+  buffer was 20% of all allocated bytes (#1336, `d8507ccd`). Thanks to @AskAlexSharov
+
+## [v1.66.0] - 2026-12-10
+
+Adds opt-in BEP 16 super-seeding and `FileInfo.PathComponents`, stops a drained
+`DownloadRateLimiter` from blocking seeding and incoming connections, and fixes more panics on
+malformed input in `metainfo` and `bencode`. Oversized data files no longer make a torrent look
+complete. No breaking API changes.
+
+**Security:**
+
+- metainfo: helpers such as `ValidatePieceLayers`, `UpvertedFiles`, `NumPieces` and
+  `PiecesRootAsByteArray` no longer panic or allocate ~1 GiB on a malformed v2 info (bad or zero
+  piece length, short pieces root) that skipped validation. Fixes
+  [GHSA-gccg-hf48-cwq4](https://github.com/anacrolix/torrent/security/advisories/GHSA-gccg-hf48-cwq4)
+  (#1312, `bfb39456`). Thanks to @g4lb
+- bencode: decoding into a struct with an embedded non-struct type, or a nil embedded pointer to an
+  unexported struct, returns an error instead of panicking; encoding an exported embedded
+  non-struct no longer panics either. Follows #1326 (#1327, `3e6fa2d6`, `3f862bb7`). Thanks to
+  @awskii
+
+**Behaviour changes:**
+
+- storage: a data file longer than the torrent no longer passes `Torrent.VerifyData`. File storage
+  won't mark complete the piece holding the end of an oversized file, and opening a file for write
+  with the classic file IO trims it to the torrent length (as mmap already did), so downloading the
+  piece again repairs it (#1330, `61a6bcf6`)
+- `ClientConfig.DownloadRateLimiter` no longer rejects incoming connections or connections for
+  seeding torrents while it is drained; outgoing dials deferred by it are retried once tokens
+  refill (#1317, `d631d265`, fixes #1241). Thanks to @aloneangel45
+
+Changes:
+
+- Add `Torrent.SetSuperSeeding` and `Torrent.SuperSeeding` for opt-in per-torrent BEP 16 initial
+  seeding: new peers are offered one piece at a time, and another only once the previous piece has
+  been seen from another peer (#1319, `eb594bc9`, refs #1104)
+- metainfo: add `FileInfo.PathComponents`, a file's path relative to the torrent's data as storage
+  and webseeds lay it out. Joining `Info.Name` with the file path is wrong for hybrid torrents whose
+  v2 tree nests the file; webseed URLs now use it (#1329, `0712c22f`)
+
+## [v1.65.0] - 2026-12-09
+
+Mostly hardening against untrusted input: storage path checks on Windows, padding files and the piece
+completion database, memory bounds on v2 file trees, `nodes`, bencode errors and WebTorrent offers,
+and several remotely triggerable panics. Also adds `Torrent.Reannounce` and hybrid v1+v2 torrent
+creation, fixes seeding v2 and hybrid torrents to libtorrent and Transmission, and stores v2
+single-file torrents as single files.
+Now requires Go 1.27.4. No breaking API changes.
+
+**Security:**
+
+- storage: `ToSafeFilePath` uses `filepath.IsLocal`, so on Windows a torrent named `C:` with `..`
+  file path components can no longer write outside the mmap storage directory. Absolute names are
+  refused on every OS (#1300, `6036502e`)
+- storage: on Windows, case folding (for example the Kelvin sign U+212A vs `k`) no longer lets a
+  torrent's path climb out of the data directory into a look-alike sibling (#1298, `13a33b34`)
+- storage: the file and mmap storages refuse a torrent whose files land on the piece completion
+  database (`.torrent.db` and sqlite's companion files, `.torrent.bolt.db`), which let peers'
+  data overwrite completion state (#1302, `7e175bad`)
+- storage: padding files are no longer stored, and a torrent whose existing files are the same file
+  on disk is refused. Padding marks come from the torrent, so before this a crafted torrent could
+  overwrite verified data, or read an unrelated file in the data directory a byte at a time through
+  the initial hash check (#1306, `d9e25803`)
+- BEP 52 hash requests are only answered for pieces known to be complete. Before, a magnet link's
+  author could recover the bytes of an unrelated file at a path the torrent names, and any peer
+  could crash a client with deferred or resource piece storage (#1307, `620c666e`)
+- A v2 file tree whose implied file paths would cost far more memory than the info itself is
+  refused; a 1 MB torrent could hold over 1 GiB of heap (#1301, `2700d55b`)
+- metainfo: the `nodes` list is decoded into concrete types, so a `.torrent` or a magnet `xs=`
+  source can no longer use it to allocate gigabytes (#1299, `7f2a48d4`)
+- bencode: decode errors quote at most 64 bytes of input, so a rejected key or number no longer
+  produces errors of hundreds of MiB that are kept while a metainfo source waits to retry (#1305,
+  `a0ff1732`)
+- bencode: the decoder skips unexported struct fields, as the encoder already did. A peer could
+  send an info dict with a `v2Spans` key and crash the client in `bencode.Unmarshal`, before the
+  infohash check, in v1.64.0 (#1326, `ec7648ec`). Thanks to @awskii
+- Fix a panic when a peer announces pieces past the end of a torrent before its info arrives
+  (#1295, `300a5fb7`). Thanks to @Sahil-4555
+- Fix a panic looking up a v2 file by pieces root when the torrent has empty files, reachable from
+  any peer's hash request or reply (#1294, `25088e06`). Thanks to @Sahil-4555
+- WebTorrent: closing a data channel for an infohash the client doesn't have no longer holds the
+  Client lock, which a websocket tracker could use to freeze the client for minutes (#1303,
+  `9f5546b8`)
+- WebTorrent: `HandshakesTimeout` now applies to the BitTorrent handshake on WebRTC conns, which
+  ignore deadlines, and offers with an `offer_id` longer than 20 bytes are ignored. A remote could
+  otherwise hold unlimited idle peer conns or make the client allocate hundreds of MiB (#1304,
+  `ef4f69d1`, `97c9cacc`)
+- Require Go 1.27.4, which fixes standard library advisories GO-2026-6809 (crypto/x509) and
+  GO-2026-6607 (ECH) that govulncheck reports as reachable, and bump pion/dtls/v3 to v3.1.16
+  (GO-2026-6165, reachable through WebTorrent) and pion/stun/v3 to v3.1.7 (GO-2026-6163) (#1324,
+  `80108cf5`)
+
+**Behaviour changes:**
+
+- The `go` directive is now `go 1.27.4`, so modules that depend on this release need Go 1.27.4 or
+  newer (#1324, `80108cf5`)
+- Padding files are read as zeroes and never written; nothing is created under `.pad` any more,
+  and existing padding files on disk are ignored. `mmapSpan.Zeroes` is added for unstored
+  segments (#1306, `d9e25803`)
+- storage: a torrent name with a leading path separator, previously placed under a non-empty
+  storage directory, is now refused (#1300, `6036502e`)
+- `metainfo.ParseMagnetV2Uri`, `TorrentSpecFromMagnetUri` and `Client.AddTorrentSpec` return an
+  error for magnets and specs without an infohash (including an all-zero v1 hash), instead of
+  panicking later in `AddTorrentOpt` (#1287, `34190707`, fixes #1242). Thanks to @MeowLuckly
+- v2 single-file torrents (a file tree with one file named after the torrent, as BEP 52 and
+  libtorrent make them) are treated as single files: `Info.IsDir` returns false, data is stored at
+  `name` rather than `name/name`, and web seeds whose URL is the file itself are no longer dropped.
+  Hybrid single-file torrents now match their v1 layout too (#1313, `4145709b`, fixes #1223)
+- metainfo: an empty file in a v2 file tree is marshalled without `"pieces root": ""`, as BEP 52
+  specifies. This changes the info bytes, and so the infohash, of code that marshals an `Info`
+  holding empty v2 files (#1322, `f2ed0f4d`)
+
+Changes:
+
+- metainfo: create hybrid v1+v2 (BEP 52) torrents with `Info.GenerateHybrid` and
+  `Info.BuildHybridFromFilePath`. Each file is read once for both hash types, files are laid out in
+  file tree order with BEP 47 padding so every file starts on a piece boundary (as libtorrent
+  does), and the piece layers are returned for `MetaInfo.PieceLayers` (#1322, `f2ed0f4d`)
+- Add `Torrent.Reannounce`, which asks the torrent's HTTP and UDP trackers for peers now, once,
+  regardless of their announce interval, like "force reannounce" in other clients (#1276,
+  `0e235272`). Thanks to @saltglass
+- Serve peer requests that run into the padding at the end of a file's last piece in v2 and hybrid
+  torrents; libtorrent and Transmission downloads from us stalled at 50 to 75% before (#1308,
+  `b23c78a9`). Thanks to @Sahil-4555
+- Message-written expvar counters are no longer double counted, and their keys are built once, so
+  writing a message doesn't allocate for them; piece priority updates are about 20% faster (#1297,
+  `58ab9a4f`). Thanks to @Sahil-4555
+- Fix a panic ("piece request order has {} and pending pieces has {N}") when completing a wanted
+  piece drops a peer that has everything: pending pieces are updated before completion callbacks
+  run (#1293, `96621c09`, fixes #1268). Thanks to @aloneangel45
+- `Torrent.KnownSwarm` holds the torrent's lock for the whole call, fixing data races and panics
+  when it's polled while peers change (#1292, `9775f5b2`, fixes #1282). Thanks to @aloneangel45
+- Fix regular tracker announces stopping for every torrent after one was dropped: the dropped
+  torrent's announce entry stayed overdue forever and stalled the announce timer (#1314,
+  `a8a19400`, fixes #1257)
+- Fix the storage package build after #1300 and #1302 crossed (#1310, `01a9bdc3`). Thanks to
+  @aloneangel45
+- Fix a flaky test that let a weakly held peer be garbage collected (#1309, `b773d28c`), and rename
+  a few newer source files to use hyphens (#1311, `b76a6c65`)
+
+## [v1.64.0] - 2026-11-30
+
+Web seeds are their own type and `Peer` is now an alias of `PeerConn`, per-torrent rate limits,
+hashing statistics, a `nowebtorrent` build tag, faster bencode decoding and peer message writing,
+and many fixes for panics, hangs and stale state in web seeds, trackers and storage. Go 1.27 is now
+required. There are breaking API changes, listed below; as usual for this module they come in a
+minor version.
+
+**Breaking changes:**
+
+- Go 1.27 is required (`go 1.27.0` in go.mod), for generic methods from multiless and generics
+  (#1233, `33c9393f`)
+- `Peer` is now a type alias of `PeerConn`, and web seeds are a separate `*WebSeed` type. Fields
+  that were promoted from the embedded `Peer` (`PeerID`, `PeerClientName`, `PeerExtensionBytes`,
+  `PeerExtensionIDs`, `PeerListenPort`, `PeerMaxRequests`) are still on `PeerConn`, but code that
+  named `PeerConn.Peer` or treated `*Peer` as covering web seeds needs updating.
+  `Torrent.WebseedPeerConns` now returns `[]*WebSeed`; `Torrent.WebSeeds` is added. `PeerConn` no
+  longer has `PeerPrefersEncryption` (#1281, `e1ba7949`)
+- `ReceivedUsefulDataEvent` is its own struct instead of `PeerMessageEvent`: `Source` is a
+  `ChunkSource` (a `*PeerConn` or a `*WebSeed`); `Peer` is kept with the same value but deprecated
+  (#1281, `e1ba7949`)
+
+**Behaviour changes:**
+
+- Pieces just downloaded are hashed before checks of stored data, within a torrent and across
+  torrents, so a large verification no longer holds back a download (#1264, `1b1f7eba`)
+- Pieces whose files are missing or too short are marked incomplete without being hashed (#1137,
+  `9295cef5`). Thanks to @Finomosec
+- Closing the `Client` closes its tracker clients (#1144, `7f4ba724`). Thanks to @gen2brain
+- `Torrent.ModifyTrackers` now stops HTTP and UDP trackers it removes (sending Stopped if they were
+  announced to) and starts ones added back; before, removed trackers kept being announced to
+  (#1275, `5548cc3e`). Thanks to @saltglass
+
+Changes:
+
+- Add `Torrent.SetRateLimiters` for per-torrent download and upload limits, checked as well as the
+  client's limits (#1288, `e9c2358f`). Thanks to @saltglass
+- Report pieces queued for hashing and being hashed (`TorrentGauges`), and pieces hashed good, bad,
+  missing or with errors (`TorrentStatCounters`, `ClientStats`) (#1274, `69d693f2`). Thanks to
+  @Finomosec
+- Add a `nowebtorrent` build tag that leaves out WebRTC peers, websocket trackers and pion (about
+  4 MB of binary) (#1126, `d6e89a32`). Thanks to @Finomosec
+- storage: `NewFileClientOpts.FilePerm`, `DirPerm` and `KeepFileModes` let callers choose file and
+  directory modes and keep permissions managed outside the client, such as default ACLs (#1255,
+  `a60af988`, fixes #1254). Thanks to @whlsxl
+- storage: optional `PieceCompletionTorrentDeleter`, implemented by the Bolt and buffered piece
+  completion stores, removes a torrent's stored completion state (`c1067d71`, `5e31011b`,
+  `28b2e133`). Thanks to @Aodi
+- Fix re-adding a dropped torrent reusing stale announce state, which could skip the Started
+  announce and find no peers (#1081, `b0c70dce`, `f601c604`). Thanks to @Aodi
+- Fix web seed downloads of v2 torrents with short pieces between files, which panicked or blocked
+  (#1127, `b2cc7f7a`). Thanks to @Finomosec
+- Fix a panic when a planned web seed request's first chunk is no longer wanted (#1140,
+  `9701fa38`). Thanks to @Finomosec
+- Fix a closed web seed staying in its torrent, and a panic from returning its piece availability
+  twice (#1284, `c666b1a3`)
+- Fix a panic when setting the info of a v2 torrent with empty files after a piece (#1265,
+  `c7d45076`)
+- Fix `Peer` methods (`Stats`, `Close`, `DownloadRate`) panicking in the `NewPeer` callback before
+  the peer's torrent is known (`ccfcfe76`, `89624e6c`)
+- Fix requesting the same v2 piece hashes over and over (#1246, `7cbe9636`). Thanks to @Sahil-4555
+- metainfo: return an error instead of panicking for a magnet link with a padded base32 btih
+  (#1236, `1580222d`). Thanks to @somaz94
+- Fix WebRTC data channel reads across SCTP message boundaries (#1227, `b6ae5794`). Thanks to
+  @jasminsehic
+- Apply the initial upload and download settings before adding peers (#1250, `30c8ef59`). Thanks
+  to @powerman2026
+- storage: fix reading and writing pieces that span an empty file with mmap storage (#1248,
+  `7b78033e`), and closing a classic part file that pieces are still writing to (#1247,
+  `c021e79b`). Thanks to @Sahil-4555
+- storage: fsync promoted read-only files through a read-only handle (#1232, `1457fd6e`). Thanks
+  to @DataHearth
+- Return the write error for a piece message's data (#1249, `c46af6f6`), and don't close a UDP
+  tracker conn twice (#1267, `e96e987b`). Thanks to @Sahil-4555
+- Free web seed scheduling state so dropped torrents can be garbage collected (#1272, `86c739b7`,
+  fixes #1271). Thanks to @istancescu
+- Performance: faster bencode struct decoding that also fixes stale-buffer bugs (#1237,
+  `2085481c`); peer messages written without reflection (#1251, `2a4789c4`, thanks to
+  @Sahil-4555); MSE decrypts in place (#1260, `2dd6544e`, thanks to @g4lb); v2 piece counts and
+  lengths computed once instead of per chunk, with `metainfo.Info.CachePieceLengths` (#1261,
+  `fd59ba78`); announce requests built at dispatch and finished announces applied in batches,
+  and announce rows reindexed only when a torrent becomes busy or idle, which held the client lock
+  for seconds with many trackers (#1139, `2b1ad234`, #1273, `7ed5d797`, thanks to @Finomosec)
+- Smaller binaries: `indexed` no longer uses go-cmp outside tests (#1253, `6039ccd6`). Thanks to
+  @AskAlexSharov
+- Require tagged releases of anacrolix/multiless v0.5.0 and anacrolix/generics v0.3.0 instead of
+  untagged commits, anacrolix/missinggo/v2 v2.13.0, and anacrolix/possum/go v0.5.0 (builds with
+  the cgo flag checks in Go 1.27.4 and 1.26.11)
+- Internal: message-derived peer state moved to `internal/peer-wire`; `PeerRequests` is an alias
+  of an ordered bitmap; multiless `Compare`/`Then` (#1258, #1278, #1269, #1270)
+- CI and docs: GitHub Releases are created from pushed version tags; test go.mod's Go version and
+  stable; CircleCI removed; README and doc link refresh; contributing and security reporting
+  guidance (#1230, #1235, #1234, #1262, #1286, #1289, `bc54f7b3`, `b5be0a43`, `48ca5fa4`). Thanks to
+  @Sahil-4555
+
 ## [v1.63.0] - 2026-11-17
 
 Security and hardening release: more fixes for remote crashes and resource exhaustion from

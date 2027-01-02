@@ -19,10 +19,19 @@ func NewMockTorrentEngine(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockTorrentEngine {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockTorrentEngine{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -74,7 +83,7 @@ type MockTorrentEngine_AddFile_Call struct {
 // AddFile is a helper method to define mock.On call
 //   - ctx context.Context
 //   - r io.Reader
-func (_e *MockTorrentEngine_Expecter) AddFile(ctx interface{}, r interface{}) *MockTorrentEngine_AddFile_Call {
+func (_e *MockTorrentEngine_Expecter) AddFile(ctx any, r any) *MockTorrentEngine_AddFile_Call {
 	return &MockTorrentEngine_AddFile_Call{Call: _e.mock.On("AddFile", ctx, r)}
 }
 
@@ -140,7 +149,7 @@ type MockTorrentEngine_AddMagnet_Call struct {
 // AddMagnet is a helper method to define mock.On call
 //   - ctx context.Context
 //   - uri string
-func (_e *MockTorrentEngine_Expecter) AddMagnet(ctx interface{}, uri interface{}) *MockTorrentEngine_AddMagnet_Call {
+func (_e *MockTorrentEngine_Expecter) AddMagnet(ctx any, uri any) *MockTorrentEngine_AddMagnet_Call {
 	return &MockTorrentEngine_AddMagnet_Call{Call: _e.mock.On("AddMagnet", ctx, uri)}
 }
 
@@ -207,7 +216,7 @@ type MockTorrentEngine_Files_Call struct {
 
 // Files is a helper method to define mock.On call
 //   - hash torrent.InfoHash
-func (_e *MockTorrentEngine_Expecter) Files(hash interface{}) *MockTorrentEngine_Files_Call {
+func (_e *MockTorrentEngine_Expecter) Files(hash any) *MockTorrentEngine_Files_Call {
 	return &MockTorrentEngine_Files_Call{Call: _e.mock.On("Files", hash)}
 }
 
@@ -260,7 +269,7 @@ type MockTorrentEngine_Remove_Call struct {
 //   - ctx context.Context
 //   - hash torrent.InfoHash
 //   - deleteFiles bool
-func (_e *MockTorrentEngine_Expecter) Remove(ctx interface{}, hash interface{}, deleteFiles interface{}) *MockTorrentEngine_Remove_Call {
+func (_e *MockTorrentEngine_Expecter) Remove(ctx any, hash any, deleteFiles any) *MockTorrentEngine_Remove_Call {
 	return &MockTorrentEngine_Remove_Call{Call: _e.mock.On("Remove", ctx, hash, deleteFiles)}
 }
 
@@ -330,7 +339,7 @@ type MockTorrentEngine_Snapshot_Call struct {
 
 // Snapshot is a helper method to define mock.On call
 //   - hash torrent.InfoHash
-func (_e *MockTorrentEngine_Expecter) Snapshot(hash interface{}) *MockTorrentEngine_Snapshot_Call {
+func (_e *MockTorrentEngine_Expecter) Snapshot(hash any) *MockTorrentEngine_Snapshot_Call {
 	return &MockTorrentEngine_Snapshot_Call{Call: _e.mock.On("Snapshot", hash)}
 }
 
@@ -363,10 +372,19 @@ func NewMockPieceRepository(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockPieceRepository {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockPieceRepository{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -397,7 +415,7 @@ type MockPieceRepository_Forget_Call struct {
 
 // Forget is a helper method to define mock.On call
 //   - infoHash string
-func (_e *MockPieceRepository_Expecter) Forget(infoHash interface{}) *MockPieceRepository_Forget_Call {
+func (_e *MockPieceRepository_Expecter) Forget(infoHash any) *MockPieceRepository_Forget_Call {
 	return &MockPieceRepository_Forget_Call{Call: _e.mock.On("Forget", infoHash)}
 }
 
@@ -430,10 +448,19 @@ func NewMockTorrentRepository(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockTorrentRepository {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockTorrentRepository{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -476,7 +503,7 @@ type MockTorrentRepository_Create_Call struct {
 // Create is a helper method to define mock.On call
 //   - ctx context.Context
 //   - t database.Torrent
-func (_e *MockTorrentRepository_Expecter) Create(ctx interface{}, t interface{}) *MockTorrentRepository_Create_Call {
+func (_e *MockTorrentRepository_Expecter) Create(ctx any, t any) *MockTorrentRepository_Create_Call {
 	return &MockTorrentRepository_Create_Call{Call: _e.mock.On("Create", ctx, t)}
 }
 
@@ -533,7 +560,7 @@ type MockTorrentRepository_Delete_Call struct {
 // Delete is a helper method to define mock.On call
 //   - ctx context.Context
 //   - infoHash string
-func (_e *MockTorrentRepository_Expecter) Delete(ctx interface{}, infoHash interface{}) *MockTorrentRepository_Delete_Call {
+func (_e *MockTorrentRepository_Expecter) Delete(ctx any, infoHash any) *MockTorrentRepository_Delete_Call {
 	return &MockTorrentRepository_Delete_Call{Call: _e.mock.On("Delete", ctx, infoHash)}
 }
 
@@ -599,7 +626,7 @@ type MockTorrentRepository_Get_Call struct {
 // Get is a helper method to define mock.On call
 //   - ctx context.Context
 //   - infoHash string
-func (_e *MockTorrentRepository_Expecter) Get(ctx interface{}, infoHash interface{}) *MockTorrentRepository_Get_Call {
+func (_e *MockTorrentRepository_Expecter) Get(ctx any, infoHash any) *MockTorrentRepository_Get_Call {
 	return &MockTorrentRepository_Get_Call{Call: _e.mock.On("Get", ctx, infoHash)}
 }
 
@@ -666,7 +693,7 @@ type MockTorrentRepository_List_Call struct {
 
 // List is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockTorrentRepository_Expecter) List(ctx interface{}) *MockTorrentRepository_List_Call {
+func (_e *MockTorrentRepository_Expecter) List(ctx any) *MockTorrentRepository_List_Call {
 	return &MockTorrentRepository_List_Call{Call: _e.mock.On("List", ctx)}
 }
 
@@ -719,7 +746,7 @@ type MockTorrentRepository_SetBytesCompleted_Call struct {
 //   - ctx context.Context
 //   - infoHash string
 //   - bytesCompleted int64
-func (_e *MockTorrentRepository_Expecter) SetBytesCompleted(ctx interface{}, infoHash interface{}, bytesCompleted interface{}) *MockTorrentRepository_SetBytesCompleted_Call {
+func (_e *MockTorrentRepository_Expecter) SetBytesCompleted(ctx any, infoHash any, bytesCompleted any) *MockTorrentRepository_SetBytesCompleted_Call {
 	return &MockTorrentRepository_SetBytesCompleted_Call{Call: _e.mock.On("SetBytesCompleted", ctx, infoHash, bytesCompleted)}
 }
 
@@ -783,7 +810,7 @@ type MockTorrentRepository_SetMetadata_Call struct {
 //   - infoHash string
 //   - name string
 //   - length int64
-func (_e *MockTorrentRepository_Expecter) SetMetadata(ctx interface{}, infoHash interface{}, name interface{}, length interface{}) *MockTorrentRepository_SetMetadata_Call {
+func (_e *MockTorrentRepository_Expecter) SetMetadata(ctx any, infoHash any, name any, length any) *MockTorrentRepository_SetMetadata_Call {
 	return &MockTorrentRepository_SetMetadata_Call{Call: _e.mock.On("SetMetadata", ctx, infoHash, name, length)}
 }
 
@@ -851,7 +878,7 @@ type MockTorrentRepository_SetPaused_Call struct {
 //   - ctx context.Context
 //   - infoHash string
 //   - paused bool
-func (_e *MockTorrentRepository_Expecter) SetPaused(ctx interface{}, infoHash interface{}, paused interface{}) *MockTorrentRepository_SetPaused_Call {
+func (_e *MockTorrentRepository_Expecter) SetPaused(ctx any, infoHash any, paused any) *MockTorrentRepository_SetPaused_Call {
 	return &MockTorrentRepository_SetPaused_Call{Call: _e.mock.On("SetPaused", ctx, infoHash, paused)}
 }
 

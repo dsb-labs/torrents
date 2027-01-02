@@ -11,7 +11,6 @@ import (
 	"sync"
 	"testing"
 
-	g "github.com/anacrolix/generics"
 	"github.com/go-quicktest/qt"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -41,11 +40,11 @@ func benchContention(b *testing.B, kind string, k int) {
 		b.Cleanup(func() { f.Close() })
 		ts.file = f
 	}
-	cfg.DefaultStorage = &torrentStorageClient{ts}
+	cfg.DefaultStorage = &torrentStorageClient{ts: ts}
 	cl.init(cfg)
 	t, _ := cl.AddTorrentOpt(AddTorrentOpts{
 		InfoHash:                 testingTorrentInfoHash,
-		Storage:                  &torrentStorageClient{ts},
+		Storage:                  &torrentStorageClient{ts: ts},
 		DisableInitialPieceCheck: true,
 	})
 	const numPieces = 256
@@ -111,9 +110,9 @@ func benchContention(b *testing.B, kind string, k int) {
 	errs := make(chan error, k)
 	for _, c := range conns {
 		go func() {
-			cl.lock()
+			c.cn.t.lockDomain()
 			err := c.cn.mainReadLoop()
-			cl.unlock()
+			c.cn.t.unlockDomain()
 			if errors.Is(err, io.EOF) {
 				err = nil
 			}
@@ -126,9 +125,8 @@ func benchContention(b *testing.B, kind string, k int) {
 			cl.lock()
 			for i, c := range conns {
 				t.pendAllChunkSpecs(i)
-				g.MakeMapIfNil(&c.cn.validReceiveChunks)
 				for ri := t.pieceRequestIndexBegin(i); ri < t.pieceRequestIndexBegin(i+1); ri++ {
-					c.cn.validReceiveChunks[ri] = 1
+					c.cn.wireState.ExpectChunk(t.requestIndexToRequest(ri))
 				}
 			}
 			cl.unlock()

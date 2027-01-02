@@ -18,10 +18,19 @@ func NewMockValidatable(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockValidatable {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockValidatable{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -89,10 +98,19 @@ func NewMockTorrentService(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockTorrentService {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockTorrentService{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -145,7 +163,7 @@ type MockTorrentService_AddFile_Call struct {
 //   - ctx context.Context
 //   - r io.Reader
 //   - opts service.AddOptions
-func (_e *MockTorrentService_Expecter) AddFile(ctx interface{}, r interface{}, opts interface{}) *MockTorrentService_AddFile_Call {
+func (_e *MockTorrentService_Expecter) AddFile(ctx any, r any, opts any) *MockTorrentService_AddFile_Call {
 	return &MockTorrentService_AddFile_Call{Call: _e.mock.On("AddFile", ctx, r, opts)}
 }
 
@@ -217,7 +235,7 @@ type MockTorrentService_AddMagnet_Call struct {
 //   - ctx context.Context
 //   - uri string
 //   - opts service.AddOptions
-func (_e *MockTorrentService_Expecter) AddMagnet(ctx interface{}, uri interface{}, opts interface{}) *MockTorrentService_AddMagnet_Call {
+func (_e *MockTorrentService_Expecter) AddMagnet(ctx any, uri any, opts any) *MockTorrentService_AddMagnet_Call {
 	return &MockTorrentService_AddMagnet_Call{Call: _e.mock.On("AddMagnet", ctx, uri, opts)}
 }
 
@@ -288,7 +306,7 @@ type MockTorrentService_Get_Call struct {
 // Get is a helper method to define mock.On call
 //   - ctx context.Context
 //   - infoHash string
-func (_e *MockTorrentService_Expecter) Get(ctx interface{}, infoHash interface{}) *MockTorrentService_Get_Call {
+func (_e *MockTorrentService_Expecter) Get(ctx any, infoHash any) *MockTorrentService_Get_Call {
 	return &MockTorrentService_Get_Call{Call: _e.mock.On("Get", ctx, infoHash)}
 }
 
@@ -355,7 +373,7 @@ type MockTorrentService_List_Call struct {
 
 // List is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockTorrentService_Expecter) List(ctx interface{}) *MockTorrentService_List_Call {
+func (_e *MockTorrentService_Expecter) List(ctx any) *MockTorrentService_List_Call {
 	return &MockTorrentService_List_Call{Call: _e.mock.On("List", ctx)}
 }
 
@@ -407,7 +425,7 @@ type MockTorrentService_Pause_Call struct {
 // Pause is a helper method to define mock.On call
 //   - ctx context.Context
 //   - infoHash string
-func (_e *MockTorrentService_Expecter) Pause(ctx interface{}, infoHash interface{}) *MockTorrentService_Pause_Call {
+func (_e *MockTorrentService_Expecter) Pause(ctx any, infoHash any) *MockTorrentService_Pause_Call {
 	return &MockTorrentService_Pause_Call{Call: _e.mock.On("Pause", ctx, infoHash)}
 }
 
@@ -465,7 +483,7 @@ type MockTorrentService_Remove_Call struct {
 //   - ctx context.Context
 //   - infoHash string
 //   - deleteFiles bool
-func (_e *MockTorrentService_Expecter) Remove(ctx interface{}, infoHash interface{}, deleteFiles interface{}) *MockTorrentService_Remove_Call {
+func (_e *MockTorrentService_Expecter) Remove(ctx any, infoHash any, deleteFiles any) *MockTorrentService_Remove_Call {
 	return &MockTorrentService_Remove_Call{Call: _e.mock.On("Remove", ctx, infoHash, deleteFiles)}
 }
 
@@ -527,7 +545,7 @@ type MockTorrentService_Resume_Call struct {
 // Resume is a helper method to define mock.On call
 //   - ctx context.Context
 //   - infoHash string
-func (_e *MockTorrentService_Expecter) Resume(ctx interface{}, infoHash interface{}) *MockTorrentService_Resume_Call {
+func (_e *MockTorrentService_Expecter) Resume(ctx any, infoHash any) *MockTorrentService_Resume_Call {
 	return &MockTorrentService_Resume_Call{Call: _e.mock.On("Resume", ctx, infoHash)}
 }
 

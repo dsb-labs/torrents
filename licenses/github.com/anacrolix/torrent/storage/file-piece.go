@@ -60,8 +60,18 @@ func (me *filePieceImpl) extent() segments.Extent {
 	}
 }
 
+// The extents of the piece in files that are stored. Padding files aren't.
 func (me *filePieceImpl) fileExtents() iter.Seq2[int, segments.Extent] {
-	return me.t.segmentLocater.LocateIter(me.extent())
+	return func(yield func(int, segments.Extent) bool) {
+		for i, e := range me.t.segmentLocater.LocateIter(me.extent()) {
+			if me.t.isPadding(i) {
+				continue
+			}
+			if !yield(i, e) {
+				return
+			}
+		}
+	}
 }
 
 func (me *filePieceImpl) pieceFiles() iter.Seq[file] {
@@ -81,6 +91,11 @@ func (me *filePieceImpl) pieceCompletion() PieceCompletion {
 
 func (me *filePieceImpl) Completion() (c Completion) {
 	c = me.t.getCompletion(me.p.Index())
+	if !c.Ok && c.Err == nil && me.dataMissing() {
+		// Nothing to hash: the piece can't be complete, and saying so lets it be requested right
+		// away rather than after a check of everything already in storage.
+		return Completion{Ok: true}
+	}
 	if !c.Ok || c.Err != nil {
 		return c
 	}
@@ -104,11 +119,34 @@ func (me *filePieceImpl) iterFileSegments() iter.Seq2[int, segments.Extent] {
 	}
 }
 
+// Reports whether a file of the piece is missing or too short to hold its part of it.
+func (me *filePieceImpl) dataMissing() bool {
+	for i, extent := range me.fileExtents() {
+		if extent.Length == 0 {
+			continue
+		}
+		file := me.t.file(i)
+		file.mu.RLock()
+		s, err := os.Stat(file.safeOsPath)
+		if me.partFiles() && errors.Is(err, fs.ErrNotExist) {
+			s, err = os.Stat(file.partFilePath())
+		}
+		file.mu.RUnlock()
+		if errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+		if err == nil && s.Size() < extent.End() {
+			return true
+		}
+	}
+	return false
+}
+
 // If a piece is complete, check constituent files have the minimum required sizes.
 func (me *filePieceImpl) checkCompleteFileSizes() (c Completion) {
 	c.Complete = true
 	c.Ok = true
-	for i, extent := range me.iterFileSegments() {
+	for i, extent := range me.fileExtents() {
 		file := me.t.file(i)
 		file.mu.RLock()
 		s, err := os.Stat(file.safeOsPath)
@@ -129,6 +167,17 @@ func (me *filePieceImpl) checkCompleteFileSizes() (c Completion) {
 				return
 			}
 			c.Err = fmt.Errorf("checking file %v: %w", file.safeOsPath, err)
+			c.Complete = false
+			return
+		}
+		if endsTooLarge(file, extent, s.Size()) {
+			me.logger().Warn(
+				"file too large for piece marked as complete",
+				"piece", me.p.Index(),
+				"file", file.safeOsPath,
+				"size", s.Size(),
+				"length", file.length())
+			c.Err = me.pieceCompletion().Set(me.pieceKey(), g.Some(false))
 			c.Complete = false
 			return
 		}
@@ -167,7 +216,59 @@ func (me *filePieceImpl) markIncompletePieces(file *file, size int64) {
 	}
 }
 
+// Reports whether the piece holds the end of the file, and the file has data past that end. No
+// piece hash covers such data, so only the file size shows it.
+func endsTooLarge(f file, extent segments.Extent, size int64) bool {
+	return extent.End() == f.length() && size > f.length()
+}
+
+// Trims data past the end of the piece's files. The piece passed its hash, so that data isn't part
+// of the torrent.
+func (me *filePieceImpl) trimTooLarge() error {
+	for i, extent := range me.fileExtents() {
+		err := me.trimFileTooLarge(me.t.file(i), extent)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (me *filePieceImpl) trimFileTooLarge(file file, extent segments.Extent) error {
+	file.mu.Lock()
+	defer file.mu.Unlock()
+	path := me.t.pathForWrite(&file)
+	s, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		path = file.safeOsPath
+		s, err = os.Stat(path)
+	}
+	if err != nil || !endsTooLarge(file, extent, s.Size()) {
+		return nil
+	}
+	me.logger().Warn("trimming file longer than torrent", "file", path, "size", s.Size(), "length", file.length())
+	// Opening for write truncates to the file length, and drops any read mapping of the old size.
+	f, err := me.t.io.openForWrite(path, file.length())
+	if err != nil {
+		return err
+	}
+	err = f.Close()
+	if err != nil {
+		return err
+	}
+	// A cached writer is reused without truncating.
+	s, err = os.Stat(path)
+	if err == nil && endsTooLarge(file, extent, s.Size()) {
+		err = fmt.Errorf("file %q has %v bytes, torrent has %v", path, s.Size(), file.length())
+	}
+	return err
+}
+
 func (me *filePieceImpl) MarkComplete() (err error) {
+	err = me.trimTooLarge()
+	if err != nil {
+		return errors.Join(err, me.MarkNotComplete())
+	}
 	err = me.pieceCompletion().Set(me.pieceKey(), g.Some(true))
 	if err != nil {
 		return
@@ -279,22 +380,17 @@ func (me *filePieceImpl) promotePartFile(f file) (err error) {
 	defer f.mu.Unlock()
 	f.race++
 	renamed, err := me.exclRenameIfExists(f.partFilePath(), f.safeOsPath)
-	if errors.Is(err, fs.ErrExist) && isPaddingFile(f.FileInfo) {
-		// Padding files of the same length can share a path, and another one got there first. It
-		// holds the same zeroes, so the part file isn't needed.
-		err = os.Remove(f.partFilePath())
-		if errors.Is(err, fs.ErrNotExist) {
-			err = nil
-		}
-		return
-	}
 	if err != nil {
 		return
 	}
 	if !renamed {
 		return
 	}
-	err = os.Chmod(f.safeOsPath, filePerm&^0o222)
+	modes := me.t.client.opts.modes()
+	if modes.keep {
+		return
+	}
+	err = os.Chmod(f.safeOsPath, modes.file&^0o222)
 	if err != nil {
 		me.logger().Info("error setting promoted file to read-only", "file", f.safeOsPath, "err", err)
 		err = nil
@@ -400,6 +496,9 @@ func (me *limitWriter) Write(p []byte) (n int, err error) {
 func (me *filePieceImpl) writeFileTo(w io.Writer, fileIndex int, extent segments.Extent) (written int64, err error) {
 	if extent.Length == 0 {
 		return
+	}
+	if me.t.isPadding(fileIndex) {
+		return zeroio.WriteZeroes(w, extent.Length)
 	}
 	file := me.t.file(fileIndex)
 	// Do we want io.WriterTo here, or are we happy to let that be type asserted in io.CopyN?

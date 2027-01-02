@@ -67,7 +67,7 @@ type pieceState struct {
 
 	// Connections that have written data to this piece since its last check.
 	// This can include connections that have closed.
-	dirtiers map[*Peer]struct{}
+	dirtiers map[chunkProvider]struct{}
 }
 
 // Fields are ordered for compactness rather than logical grouping: see the layout asserted by
@@ -118,17 +118,26 @@ func (p Piece) beginFile() int {
 // endFile is the index one past the last file this piece overlaps. It's derived rather than stored:
 // this piece's end offset is the next piece's begin offset, so the next piece's first file is also
 // this piece's last file, unless the boundary falls exactly on a file boundary (in which case this
-// piece ends at the previous file).
+// piece ends at the previous file). Empty files starting at or after this piece's end offset are
+// not part of it: pieceFirstFileIndex skips them, so they can sit before the next piece's first
+// file, or after the last piece.
 func (p Piece) endFile() int {
 	t := p.t
-	if int(p.index) == len(t.pieces)-1 {
-		return len(*t.files)
+	end := len(*t.files)
+	if int(p.index) != len(t.pieces)-1 {
+		end = t.piece(int(p.index) + 1).beginFile()
+		if (*t.files)[end].offset < p.torrentEndOffset() {
+			end++
+		}
 	}
-	nextBegin := t.piece(int(p.index) + 1).beginFile()
-	if (*t.files)[nextBegin].offset < p.torrentEndOffset() {
-		return nextBegin + 1
+	for end > p.beginFile()+1 {
+		f := (*t.files)[end-1]
+		if f.offset < p.torrentEndOffset() {
+			break
+		}
+		end--
 	}
-	return nextBegin
+	return end
 }
 
 func (p Piece) String() string {
@@ -264,15 +273,18 @@ func (p Piece) iterCleanChunks(it *roaring.IntIterator) iter.Seq[chunkIndexType]
 		for next := begin; next < end; next++ {
 			if !it.HasNext() || it.Next() != next {
 				if !yield(chunkIndexType(next - begin)) {
-					return
+					break
 				}
 			}
 		}
+		// Release the interior pointer to p.t.dirtyChunks.Bitmap so a reused iterator (such as
+		// Client.roaringIntIterator) doesn't keep a dropped Torrent alive.
+		*it = roaring.IntIterator{}
 	}
 }
 
 func (p Piece) firstCleanChunk() (_ g.Option[chunkIndexType]) {
-	for some := range p.iterCleanChunks(&p.t.cl.roaringIntIterator) {
+	for some := range p.iterCleanChunks(p.t.roaringIntIterator()) {
 		return g.Some(some)
 	}
 	return
@@ -338,11 +350,12 @@ func (p Piece) VerifyDataContext(ctx context.Context) error {
 	}
 	//log.Printf("target: %d", target)
 	for {
-		locker.RLock()
+		// Hashing finishes in domain mode, so the Client read lock isn't enough here.
+		p.t.rLockDomain()
 		done := p.state().numVerifies >= target
 		//log.Printf("got %d verifies", p.state().numVerifies)
 		numVerifiesChanged := p.state().numVerifiesCond.Signaled()
-		locker.RUnlock()
+		p.t.rUnlockDomain()
 		if done {
 			//log.Print("done")
 			return nil
@@ -519,11 +532,15 @@ func (p Piece) obtainHashV2() (hash [32]byte, err error) {
 		hash = p.mustGetOnlyFile().piecesRoot.Unwrap()
 		return
 	}
-	storage := p.Storage()
-	if c := storage.Completion(); c.Ok && !c.Complete {
+	// The hash goes to peers, so only derive it from data we'd also serve them in blocks. Storage
+	// for a piece we don't have, including one of unknown completion, can hold anything that was
+	// already at the file's path, and nothing has checked it. Check before touching storage: it
+	// isn't open with DeferStorageOpen, and some storage asserts completion is known.
+	if !p.t.pieceComplete(p.Index()) {
 		err = errors.New("piece incomplete")
 		return
 	}
+	storage := p.Storage()
 
 	h := merkle.NewHash()
 	if _, err = storage.WriteTo(h); err != nil {

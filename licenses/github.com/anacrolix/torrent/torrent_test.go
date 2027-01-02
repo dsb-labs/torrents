@@ -5,16 +5,19 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+	"unique"
 
 	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/missinggo/v2"
 	"github.com/go-quicktest/qt"
 
 	"github.com/anacrolix/torrent/bencode"
+	peerWire "github.com/anacrolix/torrent/internal/peer-wire"
 	"github.com/anacrolix/torrent/internal/testutil"
 	"github.com/anacrolix/torrent/metainfo"
 	pp "github.com/anacrolix/torrent/peer_protocol"
@@ -152,7 +155,7 @@ func TestPieceHashFailed(t *testing.T) {
 	tt.cl.lock()
 	qt.Assert(t, qt.IsNil(tt.setInfoBytesLocked(mi.InfoBytes, nil)))
 	tt.cl.unlock()
-	tt.cl.lock()
+	tt.lockDomain()
 	tt.dirtyChunks.AddRange(
 		uint64(tt.pieceRequestIndexBegin(1)),
 		uint64(tt.pieceRequestIndexBegin(1)+3))
@@ -160,7 +163,7 @@ func TestPieceHashFailed(t *testing.T) {
 	tt.pieceHashed(1, false, nil)
 	// Dirty chunks should be cleared so we can try again.
 	qt.Assert(t, qt.IsFalse(tt.pieceAllDirty(1)))
-	tt.cl.unlock()
+	tt.unlockDomain()
 }
 
 // Check the behaviour of Torrent.Metainfo when metadata is not completed.
@@ -228,10 +231,8 @@ func TestRelativeAvailabilityHaveNone(t *testing.T) {
 	tt := cl.newTorrentOpt(AddTorrentOpts{InfoHash: mi.HashInfoBytes()})
 	tt.setChunkSize(2)
 	g.MakeMapIfNil(&tt.conns)
-	pc := PeerConn{}
+	pc := PeerConn{wireState: new(peerWire.NewState())}
 	pc.t = tt
-	pc.legacyPeerImpl = &pc
-	pc.initRequestState()
 	g.InitNew(&pc.callbacks)
 	tt.cl.lock()
 	tt.conns[&pc] = struct{}{}
@@ -257,10 +258,8 @@ func TestRelativeAvailabilityHaveAllHaveNoneHave(t *testing.T) {
 	tt.setChunkSize(2)
 	g.MakeMapIfNil(&tt.conns)
 	qt.Assert(t, qt.IsNil(tt.SetInfoBytes(mi.InfoBytes)))
-	pc := PeerConn{}
+	pc := PeerConn{wireState: new(peerWire.NewState())}
 	pc.t = tt
-	pc.legacyPeerImpl = &pc
-	pc.initRequestState()
 	g.InitNew(&pc.callbacks)
 	tt.cl.lock()
 	tt.conns[&pc] = struct{}{}
@@ -392,4 +391,151 @@ func TestVerifyDataWaitsForCompletionToBeRecorded(t *testing.T) {
 	qt.Assert(t, qt.IsNil(<-verified))
 	qt.Check(t, qt.Equals(tt.BytesCompleted(), tt.Length()))
 	qt.Check(t, qt.IsTrue(tt.Complete().Bool()))
+}
+
+func TestIssue1268UpdateCompletionInvariant(t *testing.T) {
+	const pieceLength = 16384
+	info := metainfo.Info{
+		Name:        "issue1268",
+		Length:      pieceLength,
+		PieceLength: pieceLength,
+		Pieces:      make([]byte, 20),
+	}
+	infoBytes, err := bencode.Marshal(info)
+	qt.Assert(t, qt.IsNil(err))
+	mi := &metainfo.MetaInfo{InfoBytes: infoBytes}
+	ih := mi.HashInfoBytes()
+
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	qt.Assert(t, qt.IsNil(err))
+	t.Cleanup(func() { _ = l.Close() })
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_, err = pp.Handshake(context.Background(), conn, &ih, [20]byte{1}, pp.NewPeerExtensionBytes(pp.ExtensionBitFast))
+		if err != nil {
+			_ = conn.Close()
+			return
+		}
+		_, _ = conn.Write(pp.Message{Type: pp.HaveAll}.MustMarshalBinary())
+		go func() { _, _ = io.Copy(io.Discard, conn) }()
+		accepted <- conn
+	}()
+
+	storageDir := t.TempDir()
+	pc := storage.NewMapPieceCompletion()
+	st := storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir:   storageDir,
+		PieceCompletion: pc,
+		UsePartFiles:    g.Some(false),
+	})
+	defer st.Close()
+
+	var tt *Torrent
+	disconnected := make(chan struct{}, 1)
+	cfg := TestingConfig(t)
+	cfg.DisableUTP = true
+	cfg.DisableIPv6 = true
+	cfg.KeepAliveTimeout = time.Minute
+	cfg.HeaderObfuscationPolicy = HeaderObfuscationPolicy{Preferred: false, RequirePreferred: true}
+	cfg.DropMutuallyCompletePeers = true
+	cfg.DefaultStorage = st
+	cfg.Callbacks.StatusUpdated = append(cfg.Callbacks.StatusUpdated, func(e StatusUpdatedEvent) {
+		if e.Event == PeerDisconnected && tt != nil {
+			tt.assertPendingPiecesMatchRequestOrder()
+			select {
+			case disconnected <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+
+	tt, err = cl.AddTorrent(mi)
+	qt.Assert(t, qt.IsNil(err))
+	<-tt.GotInfo()
+	tt.Piece(0).SetPriority(PiecePriorityNormal)
+	tt.AddPeers([]PeerInfo{{Addr: l.Addr(), Trusted: true}})
+
+	var peerConn net.Conn
+	select {
+	case peerConn = <-accepted:
+		t.Cleanup(func() { _ = peerConn.Close() })
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for peer handshake")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var hasAll bool
+		tt.callDomainTurn(func() {
+			for c := range tt.conns {
+				all, known := c.peerHasAllPieces()
+				if all && known {
+					hasAll = true
+					break
+				}
+			}
+		})
+		if hasAll {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for peer HaveAll")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	qt.Assert(t, qt.IsNil(os.WriteFile(filepath.Join(storageDir, "issue1268"), make([]byte, pieceLength), 0o600)))
+	qt.Assert(t, qt.IsNil(pc.Set(metainfo.PieceKey{InfoHash: ih, Index: 0}, g.Some(true))))
+	tt.Piece(0).UpdateCompletion()
+
+	select {
+	case <-disconnected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for mutually complete peer disconnect")
+	}
+}
+
+func TestKnownSwarmRace(t *testing.T) {
+	cl, err := NewClient(TestingConfig(t))
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+	tt, _ := cl.AddTorrentInfoHash([20]byte{1})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 2000 {
+			addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), 6881)
+			tt.AddPeers([]PeerInfo{{Addr: addr}})
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+			tt.KnownSwarm()
+		}
+	}
+}
+
+// The piece request order key carries the torrent's current infohash, also after it changes, as it
+// does when a torrent added by its v2 short hash gets its v1 hash.
+func TestPieceRequestOrderKeyInfohash(t *testing.T) {
+	cl := newTestingClient(t)
+	cl.lock()
+	defer cl.unlock()
+	tor := cl.newTorrentForTesting()
+	qt.Check(t, qt.Equals(tor.pieceRequestOrderKey(0).InfoHash, unique.Make(testingTorrentInfoHash)))
+	newHash := metainfo.Hash{2}
+	tor.infoHash.Set(newHash)
+	qt.Check(t, qt.Equals(tor.pieceRequestOrderKey(1).InfoHash, unique.Make(newHash)))
 }

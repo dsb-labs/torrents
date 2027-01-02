@@ -16,7 +16,7 @@ const FileTreePropertiesKey = ""
 
 type FileTreeFile struct {
 	Length     int64  `bencode:"length"`
-	PiecesRoot string `bencode:"pieces root"`
+	PiecesRoot string `bencode:"pieces root,omitempty"`
 }
 
 // The fields here don't need bencode tags as the marshalling is done manually.
@@ -121,16 +121,22 @@ func (ft *FileTree) upvertedFilesInner(
 				}
 			}
 		} else {
+			// Siblings share path's array, so the file needs a copy of its own. One copy does for
+			// both fields: it's clipped, so appending to either can't write into the other.
+			path := slices.Clip(slices.Clone(path))
 			yield(FileInfo{
 				Length: ft.File.Length,
-				Path:   append([]string(nil), path...),
+				Path:   path,
 				// BEP 52 requires paths be UTF-8 if possible.
-				PathUtf8:      append([]string(nil), path...),
+				PathUtf8:      path,
 				PiecesRoot:    ft.PiecesRootAsByteArray(),
 				TorrentOffset: *offset,
 			})
 			// v2 files are piece aligned. This bumps up the offset to the next piece boundary.
-			*offset += (ft.File.Length + pieceLength - 1) / pieceLength * pieceLength
+			// A malformed info can have a zero piece length.
+			if pieceLength > 0 {
+				*offset += (ft.File.Length + pieceLength - 1) / pieceLength * pieceLength
+			}
 		}
 
 	}
@@ -152,8 +158,9 @@ func (ft *FileTree) PiecesRootAsByteArray() (ret g.Option[infohash_v2.T]) {
 	}
 	n := copy(ret.Value[:], ft.File.PiecesRoot)
 	if n != 32 {
-		// Must be 32 bytes for meta version 2 and non-empty files. See BEP 52.
-		panic(n)
+		// Must be 32 bytes for meta version 2 and non-empty files. See BEP 52. A malformed info
+		// can have another length, so report it as absent.
+		return g.Option[infohash_v2.T]{}
 	}
 	ret.Ok = true
 	return

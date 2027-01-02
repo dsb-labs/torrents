@@ -20,10 +20,19 @@ func NewMockClient(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockClient {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockClient{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -76,7 +85,7 @@ type MockClient_AddMagnet_Call struct {
 
 // AddMagnet is a helper method to define mock.On call
 //   - uri string
-func (_e *MockClient_Expecter) AddMagnet(uri interface{}) *MockClient_AddMagnet_Call {
+func (_e *MockClient_Expecter) AddMagnet(uri any) *MockClient_AddMagnet_Call {
 	return &MockClient_AddMagnet_Call{Call: _e.mock.On("AddMagnet", uri)}
 }
 
@@ -138,7 +147,7 @@ type MockClient_AddTorrent_Call struct {
 
 // AddTorrent is a helper method to define mock.On call
 //   - mi *metainfo.MetaInfo
-func (_e *MockClient_Expecter) AddTorrent(mi interface{}) *MockClient_AddTorrent_Call {
+func (_e *MockClient_Expecter) AddTorrent(mi any) *MockClient_AddTorrent_Call {
 	return &MockClient_AddTorrent_Call{Call: _e.mock.On("AddTorrent", mi)}
 }
 
@@ -244,7 +253,7 @@ type MockClient_Torrent_Call struct {
 
 // Torrent is a helper method to define mock.On call
 //   - hash metainfo.Hash
-func (_e *MockClient_Expecter) Torrent(hash interface{}) *MockClient_Torrent_Call {
+func (_e *MockClient_Expecter) Torrent(hash any) *MockClient_Torrent_Call {
 	return &MockClient_Torrent_Call{Call: _e.mock.On("Torrent", hash)}
 }
 
@@ -277,10 +286,19 @@ func NewMockTorrent(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockTorrent {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockTorrent{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -490,8 +508,8 @@ func (_c *MockTorrent_InfoHash_Call) Run(run func()) *MockTorrent_InfoHash_Call 
 	return _c
 }
 
-func (_c *MockTorrent_InfoHash_Call) Return(v metainfo.Hash) *MockTorrent_InfoHash_Call {
-	_c.Call.Return(v)
+func (_c *MockTorrent_InfoHash_Call) Return(hash metainfo.Hash) *MockTorrent_InfoHash_Call {
+	_c.Call.Return(hash)
 	return _c
 }
 
@@ -656,7 +674,7 @@ type MockTorrent_VerifyDataContext_Call struct {
 
 // VerifyDataContext is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockTorrent_Expecter) VerifyDataContext(ctx interface{}) *MockTorrent_VerifyDataContext_Call {
+func (_e *MockTorrent_Expecter) VerifyDataContext(ctx any) *MockTorrent_VerifyDataContext_Call {
 	return &MockTorrent_VerifyDataContext_Call{Call: _e.mock.On("VerifyDataContext", ctx)}
 }
 
